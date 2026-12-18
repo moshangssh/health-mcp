@@ -1,0 +1,18 @@
+{
+  "default_metrics": [
+    "heart_rate",
+    "steps",
+    "spo2",
+    "stress",
+    "hrv",
+    "temperature"
+  ],
+  "tiers": [
+    { "max_span_minutes": 120, "step_minutes": 1 },
+    { "max_span_minutes": 360, "step_minutes": 5 },
+    { "max_span_minutes": 720, "step_minutes": 10 },
+    { "max_span_minutes": 1440, "step_minutes": 15 },
+    { "max_span_minutes": 4320, "step_minutes": 30 }
+  ],
+  "default_step_minutes": 60
+}

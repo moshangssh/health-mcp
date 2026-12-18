@@ -16,6 +16,8 @@ services:
       - ./wake-notify.json:/app/wake-notify.json:ro
       # 起夜后续睡的时间关联规则
       - ./sleep.json:/app/sleep.json:ro
+      # 日内分时查询的自适应降采样阶梯与默认指标
+      - ./intraday.json:/app/intraday.json:ro
     # 只绑宿主机回环，公网入口交给 Caddy/Nginx/Tunnel
     ports:
       - "127.0.0.1:${HEALTH_MCP_PORT}:${HEALTH_MCP_PORT}"

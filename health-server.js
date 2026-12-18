@@ -11,9 +11,11 @@ const { METHODS: TRAINING_LOAD_METHODS, METHOD_UNITS, addDays, computeTrainingLo
 
 const DEFAULT_DATA_DIR = "/var/lib/health-mcp";
 const VALID_TYPES = new Set(["steps", "heart_rate", "sleep", "workouts", "all"]);
-const DATA_TYPES = ["current_status", "steps", "heart_rate", "sleep", "workouts", "daily_summary", "series", "body_battery", "training_load", "all"];
+const DATA_TYPES = ["current_status", "steps", "heart_rate", "sleep", "workouts", "daily_summary", "series", "intraday", "body_battery", "training_load", "all"];
 const TIME_RANGES = ["three_days", "today"];
 const HEART_RATE_DETAILS = ["daily", "hourly"];
+const SLEEP_DETAILS = ["curve", "summary"];
+const RESOLUTIONS = ["auto", "raw"];
 const TRAINING_LOAD_DETAILS = ["summary", "workouts"];
 const MAX_READ_DAYS = 62;
 const TZ = process.env.HEALTH_TZ || "Asia/Shanghai";
@@ -24,6 +26,20 @@ const LOCAL_DATE_FORMAT = new Intl.DateTimeFormat("en-CA", {
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
+});
+const LOCAL_CLOCK_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ,
+  month: "numeric",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const LOCAL_HM_FORMAT = new Intl.DateTimeFormat("en-US", {
+  timeZone: TZ,
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
 });
 
 function formatLocalDate(date) {
@@ -214,12 +230,29 @@ function isNapSession(session) {
 }
 
 const SLEEP_PARAMS_PATH = path.join(__dirname, "sleep.json");
+const INTRADAY_PARAMS_PATH = path.join(__dirname, "intraday.json");
+const DEFAULT_SLEEP_HR_CURVE_INTERVAL_MINUTES = 15;
+const MAX_SLEEP_VITALS_BACKFILL_DAYS = 3;
 const LOCAL_HOUR_FORMAT = new Intl.DateTimeFormat("en-US", { timeZone: TZ, hour: "2-digit", hourCycle: "h23" });
+
+function readSleepParams() {
+  const raw = JSON.parse(fs.readFileSync(SLEEP_PARAMS_PATH, "utf8"));
+  const interval = raw.hr_curve_interval_minutes === undefined
+    ? DEFAULT_SLEEP_HR_CURVE_INTERVAL_MINUTES
+    : raw.hr_curve_interval_minutes;
+  if (!Number.isSafeInteger(interval) || interval < 1 || interval > 1440) {
+    throw new Error("sleep.json hr_curve_interval_minutes must be an integer between 1 and 1440");
+  }
+  return { ...raw, hr_curve_interval_minutes: interval };
+}
+
+function readIntradayParams() {
+  return JSON.parse(fs.readFileSync(INTRADAY_PARAMS_PATH, "utf8"));
+}
 
 // 读取时关联同一醒来日的相邻睡眠。设备的 nap 标签保留在原始阶段里；关联是时间规则推断，
 // 不改落盘、不填补间隔，也不把只有清醒阶段的会话当成睡着。展示与身体电量共用这一结果。
-function classifySleepSessions(sessions) {
-  const params = JSON.parse(fs.readFileSync(SLEEP_PARAMS_PATH, "utf8"));
+function classifySleepSessions(sessions, params = readSleepParams()) {
   const classified = [];
   for (const session of [...sessions].sort((a, b) => Date.parse(a.start) - Date.parse(b.start))) {
     const sourceNap = isNapSession(session);
@@ -667,34 +700,45 @@ function mergeHealthData(dataDir, body) {
   return current;
 }
 
-function readHealthRecords(dataDir, days, type, now = new Date()) {
+function readNormalizedDayRecord(dataDir, date, type, cycleConfig) {
+  const filePath = recordPath(dataDir, date);
+  if (!fs.existsSync(filePath)) return null;
+  const record = readRecord(filePath, null);
+  if (!record) return null;
+  // 历史文件中的旧评分字段也不再输出；读取不改写磁盘。
+  if (record.sleep) delete record.sleep.score;
+  for (const session of record.sleep_sessions || []) delete session.score;
+  if (Array.isArray(record.sleep_stats)) record.sleep_stats = normalizeSleepStats(record.sleep_stats);
+  const cycle = cycleContextForDate(cycleConfig, record.date || date);
+  if (type && type !== "all") {
+    const filtered = { date: record.date || date };
+    if (record[type]) filtered[type] = record[type];
+    if (type === "sleep" && record.sleep_sessions) filtered.sleep_sessions = record.sleep_sessions;
+    if (cycle) filtered.cycle = cycle;
+    return filtered;
+  }
+  if (cycle) record.cycle = cycle;
+  return record;
+}
+
+function readHealthRecordsForDates(dataDir, dates, type) {
   const records = [];
   const cycleConfig = readCycleConfig(dataDir);
+  for (const date of dates) {
+    const record = readNormalizedDayRecord(dataDir, date, type, cycleConfig);
+    if (record) records.push(record);
+  }
+  return records;
+}
+
+function readHealthRecords(dataDir, days, type, now = new Date()) {
+  const dates = [];
   for (let index = 0; index < days; index += 1) {
     const dateValue = new Date(now);
     dateValue.setDate(dateValue.getDate() - index);
-    const date = formatLocalDate(dateValue);
-    const filePath = recordPath(dataDir, date);
-    if (!fs.existsSync(filePath)) continue;
-    const record = readRecord(filePath, null);
-    if (!record) continue;
-    // 历史文件中的旧评分字段也不再输出；读取不改写磁盘。
-    if (record.sleep) delete record.sleep.score;
-    for (const session of record.sleep_sessions || []) delete session.score;
-    if (Array.isArray(record.sleep_stats)) record.sleep_stats = normalizeSleepStats(record.sleep_stats);
-    const cycle = cycleContextForDate(cycleConfig, record.date || date);
-    if (type && type !== "all") {
-      const filtered = { date: record.date || date };
-      if (record[type]) filtered[type] = record[type];
-      if (type === "sleep" && record.sleep_sessions) filtered.sleep_sessions = record.sleep_sessions;
-      if (cycle) filtered.cycle = cycle;
-      records.push(filtered);
-    } else {
-      if (cycle) record.cycle = cycle;
-      records.push(record);
-    }
+    dates.push(formatLocalDate(dateValue));
   }
-  return records;
+  return readHealthRecordsForDates(dataDir, dates, type);
 }
 
 function nullableNumber(value) {
@@ -724,11 +768,15 @@ function heartRateSummary(record) {
   };
 }
 
-function dailySummary(record) {
-  const classified = classifySleepSessions(record.sleep_sessions || []);
+function dailySummary(record, sleepParams = readSleepParams()) {
+  const hasOwnSessions = Array.isArray(record.sleep_sessions) && record.sleep_sessions.length > 0;
+  const classified = classifySleepSessions(record.sleep_sessions || [], sleepParams);
   const continuationMinutes = classified
     .filter(({ sourceNap, nap }) => sourceNap && !nap)
     .reduce((sum, { session }) => sum + stageMinutesOf(session, ["nap_min"]), 0);
+  const mainSleepMinutes = hasOwnSessions
+    ? classified.filter(({ nap }) => !nap).reduce((sum, { session }) => sum + (nullableNumber(session.duration_min) ?? 0), 0)
+    : nullableNumber(record.sleep?.duration_min);
   return {
     date: record.date,
     steps: nullableNumber(record?.steps?.total),
@@ -747,7 +795,9 @@ function dailySummary(record) {
     // the watch sent no report for.
     sleep_stats: latestSleepStats(record),
     sleep: record.sleep ? {
-      duration_min: nullableNumber(record.sleep.duration_min), deep_min: nullableNumber(record.sleep.deep_min),
+      duration_min: nullableNumber(record.sleep.duration_min),
+      main_sleep_min: mainSleepMinutes,
+      deep_min: nullableNumber(record.sleep.deep_min),
       light_min: nullableNumber(record.sleep.light_min), rem_min: nullableNumber(record.sleep.rem_min),
       awake_min: nullableNumber(record.sleep.awake_min),
       nap_min: continuationMinutes > 0
@@ -771,14 +821,141 @@ function lastIngestAt(records) {
 function formatLocalClock(value) {
   const date = new Date(value || "");
   if (Number.isNaN(date.getTime())) return null;
-  const parts = new Intl.DateTimeFormat("en-US", { timeZone: TZ, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(date).reduce((result, part) => { result[part.type] = part.value; return result; }, {});
+  const parts = LOCAL_CLOCK_FORMAT.formatToParts(date).reduce((result, part) => { result[part.type] = part.value; return result; }, {});
   return `${parts.month}/${parts.day} ${parts.hour}:${parts.minute}`;
+}
+
+function formatLocalHM(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  const parts = LOCAL_HM_FORMAT.formatToParts(date).reduce((result, part) => { result[part.type] = part.value; return result; }, {});
+  return `${parts.hour}:${parts.minute}`;
+}
+
+function localDayStartCached(dateStr, cache) {
+  if (!cache.has(dateStr)) cache.set(dateStr, localDateStart(dateStr, formatLocalDate));
+  return cache.get(dateStr);
+}
+
+// 睡眠会话按醒来日落盘，跨午夜入睡的前半夜心率/血氧样本存在前一日文件。
+// 读取这些前置日文件的采样点仅用于非小睡会话的睡眠反查，不改变返回窗口与 last_ingest_at。
+function collectVitalsPool(dataDir, records, sessions) {
+  const loadedDates = new Set(records.map((record) => record.date).filter(Boolean));
+  const extraRecords = [];
+  if (dataDir) {
+    const extraDates = new Set();
+    for (const session of sessions) {
+      const startMs = Date.parse(session.start);
+      const endMs = Date.parse(session.end);
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || startMs > endMs) continue;
+      // 跳过异常超长跨度的脏会话，防止坏时间戳触发海量日文件探测。
+      if (endMs - startMs > MAX_SLEEP_VITALS_BACKFILL_DAYS * 86400000) continue;
+      let date = formatLocalDate(new Date(startMs));
+      const endDate = formatLocalDate(new Date(endMs));
+      while (date <= endDate) {
+        if (!loadedDates.has(date)) extraDates.add(date);
+        date = addDays(date, 1);
+      }
+    }
+    for (const date of [...extraDates].sort()) {
+      const filePath = recordPath(dataDir, date);
+      if (!fs.existsSync(filePath)) continue;
+      const extra = readRecord(filePath, null);
+      if (extra) extraRecords.push(extra);
+    }
+  }
+  const byDate = [...extraRecords, ...records].sort((a, b) => String(a.date || "").localeCompare(String(b.date || "")));
+  const hrMap = new Map();
+  const spo2Map = new Map();
+  for (const record of byDate) {
+    for (const sample of record?.heart_rate?.samples || []) {
+      const ms = Date.parse(sample.ts || sample.timestamp || sample.time || "");
+      const value = nullableNumber(sample.bpm ?? sample.value);
+      if (Number.isFinite(ms) && value !== null && value > 0) hrMap.set(ms, value);
+    }
+    for (const sample of record?.spo2?.samples || []) {
+      const ms = Date.parse(sample.ts || sample.timestamp || sample.time || "");
+      const value = nullableNumber(sample.value);
+      if (Number.isFinite(ms) && value !== null && value > 0) spo2Map.set(ms, value);
+    }
+  }
+  const byTime = (a, b) => a[0] - b[0];
+  return {
+    heartRate: [...hrMap.entries()].sort(byTime),
+    spo2: [...spo2Map.entries()].sort(byTime),
+  };
+}
+
+function summarizeVitalSamples(samples, includeMaxTime) {
+  if (!samples.length) return null;
+  let min = samples[0][1]; let minMs = samples[0][0];
+  let max = samples[0][1]; let maxMs = samples[0][0];
+  let sum = 0;
+  for (const [ms, value] of samples) {
+    sum += value;
+    // 并列极值保留最早出现时刻，便于判断夜间是否较早触底恢复。
+    if (value < min) { min = value; minMs = ms; }
+    if (value > max) { max = value; maxMs = ms; }
+  }
+  return {
+    min,
+    min_at: new Date(minMs).toISOString(),
+    min_local: formatLocalClock(minMs),
+    max,
+    ...(includeMaxTime ? { max_at: new Date(maxMs).toISOString(), max_local: formatLocalClock(maxMs) } : {}),
+    avg: round1(sum / samples.length),
+    sample_count: samples.length,
+  };
+}
+
+function buildSleepHrCurve(samples, intervalMinutes, dayStartCache) {
+  if (!samples.length) return [];
+  const stepMs = intervalMinutes * MINUTE_MS;
+  const buckets = new Map();
+  for (const [ms, value] of samples) {
+    const dayStart = localDayStartCached(formatLocalDate(new Date(ms)), dayStartCache);
+    const bucketMs = dayStart + Math.floor((ms - dayStart) / stepMs) * stepMs;
+    let bucket = buckets.get(bucketMs);
+    if (!bucket) {
+      bucket = { sum: 0, min: value, max: value, n: 0 };
+      buckets.set(bucketMs, bucket);
+    }
+    bucket.sum += value;
+    if (value < bucket.min) bucket.min = value;
+    if (value > bucket.max) bucket.max = value;
+    bucket.n += 1;
+  }
+  return [...buckets.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([bucketMs, bucket]) => ({
+      t: formatLocalHM(bucketMs),
+      hr: Math.round(bucket.sum / bucket.n),
+      min: bucket.min,
+      max: bucket.max,
+      n: bucket.n,
+    }));
+}
+
+// 用离散分钟样本反查单段睡眠内的心率/血氧极值与走势；与手环原生 sleep_stats 口径独立，互不覆盖。
+function sleepVitalsForSession(session, vitalsPool, intervalMinutes, includeCurve, dayStartCache) {
+  const startMs = Date.parse(session.start);
+  const endMs = Date.parse(session.end);
+  const validSpan = Number.isFinite(startMs) && Number.isFinite(endMs) && startMs <= endMs;
+  const hrSamples = validSpan ? vitalsPool.heartRate.filter(([ms]) => ms >= startMs && ms <= endMs) : [];
+  const spo2Samples = validSpan ? vitalsPool.spo2.filter(([ms]) => ms >= startMs && ms <= endMs) : [];
+  return {
+    source: "discrete_samples",
+    ...(includeCurve ? { hr_curve_step_min: intervalMinutes } : {}),
+    heart_rate: summarizeVitalSamples(hrSamples, true),
+    spo2: summarizeVitalSamples(spo2Samples, false),
+    ...(includeCurve ? { hr_curve: buildSleepHrCurve(hrSamples, intervalMinutes, dayStartCache) } : {}),
+  };
 }
 
 // `hasOwnSessions` 说的是这一天有没有独立存下来的 sleep_sessions。有的话 record.sleep 是它们的
 // 合计（含午睡），无 stages 的 session 无从知道自己的阶段，只能报未知；没有的话 record.sleep 就是
 // 这一夜本身（旧版把整夜当一个对象上传的那条路径），它的阶段值正是这一夜的，直接读。
-function sleepSession(record, classification, hasOwnSessions) {
+function sleepSession(record, classification, hasOwnSessions, sampledVitals) {
   const { session, nap: isNap, sourceNap, continuationOf, gapMinutes } = classification;
   const stages = Array.isArray(session.stages) ? session.stages : [];
   const deep = stageMinutesOf(session, ["deep_min"]); const light = stageMinutesOf(session, ["light_min"]); const rem = stageMinutesOf(session, ["rem_min"]); const awake = stageMinutesOf(session, ["awake_min"]);
@@ -786,6 +963,7 @@ function sleepSession(record, classification, hasOwnSessions) {
   const toIso = (value) => Number.isNaN(new Date(value || "").getTime()) ? null : new Date(value).toISOString();
   const result = { type: isNap ? "nap" : "sleep", start: formatLocalClock(session.start), end: formatLocalClock(session.end), start_at: toIso(session.start), end_at: toIso(session.end), total_minutes: duration, duration_text: `${Math.floor(duration / 60)}h ${duration % 60}min` };
   if (isNap) return result;
+  if (sampledVitals !== undefined) result.sampled_vitals = sampledVitals;
   if (continuationOf !== null) Object.assign(result, {
     source_type: sourceNap ? "nap" : "sleep", continuation_of: toIso(continuationOf), unrecorded_gap_minutes: gapMinutes,
   });
@@ -807,13 +985,28 @@ function sleepSession(record, classification, hasOwnSessions) {
   return Object.assign(result, { deep_sleep_minutes: deep, light_sleep_minutes: light, rem_sleep_minutes: rem, awake_minutes: awake });
 }
 
-function sleepSessions(records) {
-  return records.flatMap((record) => {
+function sleepSessions(records, { dataDir = null, includeCurve = true, sleepParams = readSleepParams() } = {}) {
+  const intervalMinutes = sleepParams.hr_curve_interval_minutes;
+  const perRecord = records.map((record) => {
     // 有独立 session 时 record.sleep 只是合计；没有时这个 fallback 把 record.sleep 自己当那一夜。
     const hasOwnSessions = Array.isArray(record.sleep_sessions) && record.sleep_sessions.length > 0;
     const sessions = hasOwnSessions ? record.sleep_sessions : (record.sleep?.start || record.sleep?.end ? [record.sleep] : []);
-    return classifySleepSessions(sessions).map((classification) => ({ session: sleepSession(record, classification, hasOwnSessions), end: new Date(classification.session.end || "").getTime() }));
-  }).sort((a, b) => b.end - a.end).map(({ session }) => session);
+    return { record, hasOwnSessions, classified: classifySleepSessions(sessions, sleepParams) };
+  });
+  const nonNapSessions = perRecord.flatMap(({ classified }) => classified.filter(({ nap }) => !nap).map(({ session }) => session));
+  const vitalsPool = nonNapSessions.length
+    ? collectVitalsPool(dataDir, records, nonNapSessions)
+    : { heartRate: [], spo2: [] };
+  const dayStartCache = new Map();
+  return perRecord.flatMap(({ record, hasOwnSessions, classified }) => classified.map((classification) => {
+    const vitals = classification.nap
+      ? undefined
+      : sleepVitalsForSession(classification.session, vitalsPool, intervalMinutes, includeCurve, dayStartCache);
+    return {
+      session: sleepSession(record, classification, hasOwnSessions, vitals),
+      end: new Date(classification.session.end || "").getTime(),
+    };
+  })).sort((a, b) => b.end - a.end).map(({ session }) => session);
 }
 
 // The watch's own report for each night, newest first, beside the sessions. It is the only place the
@@ -891,20 +1084,237 @@ const SERIES_KEYS = ["steps", "heart_rate", "resting_heart_rate", "spo2", "stres
 // arousal, an apnea reading's level, a night's sleep figures — so they come through as they were
 // sent. A series the day holds no entry for stays absent, like the ones above it.
 const DATED_LIST_KEYS = ["sleep_stats", "emotions", "sleep_apnea", "workouts", "heart_rate_coverage"];
+const INTRADAY_NUMERIC_KEYS = new Set(["heart_rate", "steps", "spo2", "stress", "hrv", "temperature"]);
+const ALL_METRIC_KEYS = [...SERIES_KEYS, ...DATED_LIST_KEYS, "sleep_sessions"];
 
-function seriesForRecord(record) {
+function parseQueryTimestamp(value, name, { endOfDay = false } = {}) {
+  const text = String(value ?? "").trim();
+  if (!text) throw new Error(`${name} must not be empty`);
+  const dateOnly = /^(\d{4}-\d{2}-\d{2})$/.exec(text);
+  if (dateOnly) {
+    if (parseDateDay(dateOnly[1]) === null) throw new Error(`${name} is not a valid calendar date`);
+    return endOfDay
+      ? localDateStart(addDays(dateOnly[1], 1), formatLocalDate) - 1
+      : localDateStart(dateOnly[1], formatLocalDate);
+  }
+  const localClock = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text);
+  if (localClock) {
+    const [, dateStr, hh, mm, ss] = localClock;
+    const hour = Number(hh); const minute = Number(mm); const second = ss === undefined ? 0 : Number(ss);
+    if (parseDateDay(dateStr) === null || hour > 23 || minute > 59 || second > 59) {
+      throw new Error(`${name} is not a valid local timestamp`);
+    }
+    return localDateStart(dateStr, formatLocalDate) + ((hour * 60 + minute) * 60 + second) * 1000;
+  }
+  const isoWithZone = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i.exec(text);
+  if (isoWithZone) {
+    const [, dateStr, hh, mm, ss] = isoWithZone;
+    const hour = Number(hh); const minute = Number(mm); const second = ss === undefined ? 0 : Number(ss);
+    if (parseDateDay(dateStr) === null || hour > 23 || minute > 59 || second > 59) {
+      throw new Error(`${name} is not a valid ISO timestamp`);
+    }
+    const ms = Date.parse(text.replace(" ", "T"));
+    if (Number.isFinite(ms)) return ms;
+  }
+  throw new Error(`${name} must be an ISO 8601 timestamp with timezone, YYYY-MM-DD HH:MM, or YYYY-MM-DD`);
+}
+
+function parseTimeWindow(args, defaultDays, now = new Date()) {
+  const hasFrom = args.from !== undefined && args.from !== null;
+  const hasTo = args.to !== undefined && args.to !== null;
+  if (!hasFrom && !hasTo) {
+    const today = formatLocalDate(now);
+    const dates = Array.from({ length: defaultDays }, (_, index) => addDays(today, -index));
+    const fromDate = dates[dates.length - 1];
+    return {
+      explicit: false,
+      fromMs: localDateStart(fromDate, formatLocalDate),
+      toMs: localDateStart(addDays(today, 1), formatLocalDate) - 1,
+      spanMinutes: defaultDays * 1440,
+      dates,
+      days: defaultDays,
+    };
+  }
+  let toMs = hasTo ? parseQueryTimestamp(args.to, "to", { endOfDay: true }) : now.getTime();
+  let fromMs = hasFrom
+    ? parseQueryTimestamp(args.from, "from", { endOfDay: false })
+    : localDateStart(formatLocalDate(new Date(toMs)), formatLocalDate);
+  if (fromMs >= toMs) throw new Error("from must be earlier than to");
+  const startDate = formatLocalDate(new Date(fromMs));
+  const endDate = formatLocalDate(new Date(toMs));
+  const dates = [];
+  for (let date = endDate; date >= startDate; date = addDays(date, -1)) {
+    dates.push(date);
+    if (dates.length > MAX_READ_DAYS) {
+      throw new Error(`requested window spans more than ${MAX_READ_DAYS} days`);
+    }
+  }
+  return {
+    explicit: true,
+    fromMs,
+    toMs,
+    spanMinutes: Math.max(1, Math.ceil((toMs - fromMs) / MINUTE_MS)),
+    dates,
+    days: dates.length,
+  };
+}
+
+function formatWindowMeta(window) {
+  return {
+    from: new Date(window.fromMs).toISOString(),
+    to: new Date(window.toMs).toISOString(),
+    from_local: formatLocalClock(window.fromMs),
+    to_local: formatLocalClock(window.toMs),
+    span_minutes: window.spanMinutes,
+  };
+}
+
+function resolveRequestedMetrics(rawMetrics, fallback) {
+  if (rawMetrics === undefined) return fallback;
+  if (!Array.isArray(rawMetrics) || rawMetrics.length === 0) {
+    throw new Error("metrics must be a non-empty array of metric keys");
+  }
+  const unique = [];
+  for (const item of rawMetrics) {
+    const key = String(item);
+    if (!ALL_METRIC_KEYS.includes(key)) {
+      throw new Error(`unknown metric: ${key}`);
+    }
+    if (!unique.includes(key)) unique.push(key);
+  }
+  return unique;
+}
+
+function resolveStepMinutes(spanMinutes, args, config) {
+  if (args.bucket_minutes !== undefined) {
+    const step = Number(args.bucket_minutes);
+    if (!Number.isSafeInteger(step) || step < 1 || step > 1440) {
+      throw new Error("bucket_minutes must be an integer between 1 and 1440");
+    }
+    return step;
+  }
+  for (const tier of config.tiers || []) {
+    if (spanMinutes <= tier.max_span_minutes) return tier.step_minutes;
+  }
+  return config.default_step_minutes;
+}
+
+function filterSeriesSamples(samples, window) {
+  if (!window?.explicit) return samples;
+  return samples.filter((sample) => {
+    const ms = Date.parse(sample.ts || sample.timestamp || sample.time || "");
+    return Number.isFinite(ms) && ms >= window.fromMs && ms <= window.toMs;
+  });
+}
+
+function filterDatedEntries(key, entries, window) {
+  if (!window?.explicit) return entries;
+  if (key === "heart_rate_coverage" || key === "workouts") {
+    const halfOpen = key === "heart_rate_coverage";
+    return entries.filter((entry) => {
+      const startMs = Date.parse(entry.timestamp || "");
+      const endMs = Date.parse(entry.end_time || "");
+      if (!Number.isFinite(startMs)) return false;
+      if (Number.isFinite(endMs) && endMs >= startMs) {
+        return halfOpen
+          ? startMs < window.toMs && endMs > window.fromMs
+          : startMs <= window.toMs && endMs >= window.fromMs;
+      }
+      return startMs >= window.fromMs && startMs <= window.toMs;
+    });
+  }
+  if (key === "sleep_stats") {
+    return entries.filter((entry) => {
+      const startMs = Date.parse(entry.fall_asleep_time || "");
+      const endMs = Date.parse(entry.wakeup_time || entry.rising_time || entry.timestamp || "");
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        return startMs <= window.toMs && endMs >= window.fromMs;
+      }
+      const ms = Date.parse(entry.timestamp || "");
+      return Number.isFinite(ms) && ms >= window.fromMs && ms <= window.toMs;
+    });
+  }
+  return entries.filter((entry) => {
+    const ms = Date.parse(entry.timestamp || "");
+    return Number.isFinite(ms) && ms >= window.fromMs && ms <= window.toMs;
+  });
+}
+
+function filterSleepSessionEntries(sessions, window) {
+  const cleaned = sessions.map(({ session_key, ...session }) => session);
+  if (!window?.explicit) return cleaned;
+  return cleaned.filter((session) => {
+    const startMs = Date.parse(session.start || "");
+    const endMs = Date.parse(session.end || "");
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return false;
+    return startMs <= window.toMs && endMs >= window.fromMs;
+  });
+}
+
+function downsampleNumericSamples(date, key, samples, stepMin, window, dayStartCache) {
+  const filtered = filterSeriesSamples(samples, window);
+  if (!filtered.length) return [];
+  const stepMs = stepMin * MINUTE_MS;
+  const dayStart = localDayStartCached(date, dayStartCache);
+  const buckets = new Map();
+  for (const sample of filtered) {
+    const ms = Date.parse(sample.ts || sample.timestamp || sample.time || "");
+    const value = nullableNumber(key === "heart_rate" ? sample.bpm ?? sample.value : sample.value);
+    if (!Number.isFinite(ms) || value === null) continue;
+    if (key !== "temperature" && value <= 0) continue;
+    const bucketMs = dayStart + Math.floor((ms - dayStart) / stepMs) * stepMs;
+    let bucket = buckets.get(bucketMs);
+    if (!bucket) {
+      bucket = { sum: 0, min: value, max: value, n: 0 };
+      buckets.set(bucketMs, bucket);
+    }
+    bucket.sum += value;
+    if (value < bucket.min) bucket.min = value;
+    if (value > bucket.max) bucket.max = value;
+    bucket.n += 1;
+  }
+  return [...buckets.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([bucketMs, bucket]) => key === "steps"
+      ? { t: formatLocalHM(bucketMs), sum: Math.round(bucket.sum) }
+      : { t: formatLocalHM(bucketMs), avg: round1(bucket.sum / bucket.n), min: round1(bucket.min), max: round1(bucket.max), n: bucket.n });
+}
+
+function formatDownsampleNote(stepMin, raw, config = null) {
+  if (raw) return "Raw unaggregated samples within window. Missing timestamps mean no samples (not zero).";
+  if (stepMin === 1) return "1-min buckets (empty buckets omitted = no samples, not zero).";
+  const oneMinMaxSpan = (config?.tiers || []).find((tier) => tier.step_minutes === 1)?.max_span_minutes;
+  const drillHint = Number.isFinite(oneMinMaxSpan)
+    ? `Narrow from/to to <=${oneMinMaxSpan} min or set resolution='raw' for 1-min detail.`
+    : "Set resolution='raw' for unaggregated detail.";
+  return `Aggregated into ${stepMin}-min buckets (empty buckets omitted = no samples, not zero). ${drillHint}`;
+}
+
+function seriesForRecord(record, { metrics = null, window = null, stepMin = null, dayStartCache = null } = {}) {
+  const allow = (key) => metrics === null || metrics.includes(key);
   const day = { date: record.date };
-  if (record.steps?.bucket_seconds !== undefined) day.steps_bucket_seconds = record.steps.bucket_seconds;
+  if (allow("steps") && record.steps?.bucket_seconds !== undefined && stepMin === null) {
+    day.steps_bucket_seconds = record.steps.bucket_seconds;
+  }
   for (const key of SERIES_KEYS) {
+    if (!allow(key)) continue;
     const samples = record[key]?.samples;
-    if (Array.isArray(samples) && samples.length) day[key] = samples;
+    if (!Array.isArray(samples) || !samples.length) continue;
+    const values = stepMin !== null && INTRADAY_NUMERIC_KEYS.has(key)
+      ? downsampleNumericSamples(record.date, key, samples, stepMin, window, dayStartCache)
+      : filterSeriesSamples(samples, window);
+    if (values.length) day[key] = values;
   }
   for (const key of DATED_LIST_KEYS) {
-    if (Array.isArray(record[key]) && record[key].length) day[key] = record[key];
+    if (!allow(key)) continue;
+    if (!Array.isArray(record[key]) || !record[key].length) continue;
+    const entries = filterDatedEntries(key, record[key], window);
+    if (entries.length) day[key] = entries;
   }
-  if (Array.isArray(record.sleep_sessions) && record.sleep_sessions.length) {
+  if (allow("sleep_sessions") && Array.isArray(record.sleep_sessions) && record.sleep_sessions.length) {
     // session_key is the storage-side dedup key, not something the watch reported.
-    day.sleep_sessions = record.sleep_sessions.map(({ session_key, ...session }) => session);
+    const entries = filterSleepSessionEntries(record.sleep_sessions, window);
+    if (entries.length) day.sleep_sessions = entries;
   }
   return day;
 }
@@ -1506,11 +1916,36 @@ function parseHealthToolRequest(args = {}) {
 
 function readHealthToolResult(dataDir, args = {}) {
   const { dataType, timeRange, days } = parseHealthToolRequest(args);
-  const today = formatLocalDate(new Date());
-  const records = readHealthRecords(dataDir, dataType === "current_status" ? 3 : days, "all");
-  const summaries = records.map(dailySummary).sort((a, b) => a.date.localeCompare(b.date));
+  if (args.sleep_detail !== undefined && !SLEEP_DETAILS.includes(args.sleep_detail)) {
+    throw new Error("sleep_detail must be curve or summary");
+  }
+  if (args.resolution !== undefined && !RESOLUTIONS.includes(args.resolution)) {
+    throw new Error("resolution must be auto or raw");
+  }
+  if (args.resolution === "raw" && args.bucket_minutes !== undefined) {
+    throw new Error("bucket_minutes cannot be used when resolution is raw");
+  }
+  const now = new Date();
+  const today = formatLocalDate(now);
+  const windowQuery = dataType === "intraday" || dataType === "series"
+    ? parseTimeWindow(args, days, now)
+    : null;
+  const records = windowQuery
+    ? readHealthRecordsForDates(dataDir, windowQuery.dates, "all")
+    : readHealthRecords(dataDir, dataType === "current_status" ? 3 : days, "all", now);
+  const needsSummaries = dataType === "current_status" || dataType === "steps" || dataType === "heart_rate" || dataType === "daily_summary" || dataType === "all";
+  const needsSleep = dataType === "current_status" || dataType === "sleep" || dataType === "all";
+  const sleepParams = needsSummaries || needsSleep ? readSleepParams() : null;
+  const summaries = needsSummaries
+    ? records.map((record) => dailySummary(record, sleepParams)).sort((a, b) => a.date.localeCompare(b.date))
+    : [];
   const todayRecord = records.find((record) => record.date === today) || {};
-  const sleep = sleepSessions(records);
+  const includeSleepCurve = dataType === "current_status"
+    ? args.sleep_detail === "curve"
+    : args.sleep_detail !== "summary";
+  const sleep = needsSleep
+    ? sleepSessions(records, { dataDir, includeCurve: includeSleepCurve, sleepParams })
+    : [];
   const resultBase = { success: true, data_type: dataType, last_ingest_at: lastIngestAt(records) };
   // The profile describes the person, not the day, so it is attached once to every answer rather
   // than repeated per day summary.
@@ -1520,8 +1955,17 @@ function readHealthToolResult(dataDir, args = {}) {
     ? Object.assign({}, ...["heart_rate", "spo2", "stress", "hrv", "temperature"].map((key) =>
       readingFields(latestSeriesSample(todayRecord, key), key === "heart_rate" && dataType === "all" ? "today_heart_rate" : key)))
     : {};
-  if (dataType === "current_status") return withContext({ ...resultBase, today_steps: summaries.find((summary) => summary.date === today)?.steps ?? null, today_calories: summaries.find((summary) => summary.date === today)?.calories ?? null, ...currentReadings, sleep_score: nullableNumber(latestSleepStats(todayRecord)?.sleep_score), sleep_stats: latestSleepStats(todayRecord), latest_sleep: sleep[0] || null });
-  const range = { ...resultBase, time_range: timeRange, days };
+  if (dataType === "current_status") {
+    const latestMainSleep = sleep.find((session) => session.type === "sleep" && !session.continuation_of)
+      || sleep.find((session) => session.type === "sleep")
+      || null;
+    return withContext({ ...resultBase, today_steps: summaries.find((summary) => summary.date === today)?.steps ?? null, today_calories: summaries.find((summary) => summary.date === today)?.calories ?? null, ...currentReadings, sleep_score: nullableNumber(latestSleepStats(todayRecord)?.sleep_score), sleep_stats: latestSleepStats(todayRecord), latest_sleep: sleep[0] || null, latest_main_sleep: latestMainSleep });
+  }
+  const range = {
+    ...resultBase,
+    time_range: windowQuery?.explicit ? "custom" : timeRange,
+    days: windowQuery ? windowQuery.days : days,
+  };
   if (dataType === "steps") return withContext({ ...range, today_steps: summaries.find((summary) => summary.date === today)?.steps ?? null, summaries: summaries.map(({ date, steps, calories }) => ({ date, steps, calories })) });
   if (dataType === "heart_rate") {
     const result = withContext({ ...range, ...readingFields(records.map((record) => latestSeriesSample(record, "heart_rate")).find((sample) => sample !== null), "latest_heart_rate"), daily_summaries: summaries.map(({ date, hr_max, hr_min, hr_avg, hr_resting }) => ({ date, hr_max, hr_min, hr_avg, hr_resting })) });
@@ -1530,7 +1974,40 @@ function readHealthToolResult(dataDir, args = {}) {
   if (dataType === "sleep") return withContext({ ...range, recent_sleep_list: sleep, recent_sleep_stats_list: sleepStatsList(records) });
   if (dataType === "workouts") return withContext({ ...range, recent_workout_list: workoutEntries(records) });
   if (dataType === "daily_summary") return withContext({ ...range, summaries });
-  if (dataType === "series") return withContext({ ...range, series: records.map(seriesForRecord) });
+  if (dataType === "intraday") {
+    const config = readIntradayParams();
+    const metrics = resolveRequestedMetrics(args.metrics, config.default_metrics);
+    const raw = args.resolution === "raw";
+    const stepMin = raw ? null : resolveStepMinutes(windowQuery.spanMinutes, args, config);
+    const dayStartCache = new Map();
+    const chronological = [...records].sort((a, b) => a.date.localeCompare(b.date));
+    return withContext({
+      ...range,
+      window: formatWindowMeta(windowQuery),
+      step_min: stepMin,
+      resolution: raw ? "raw" : (args.bucket_minutes !== undefined ? "custom" : "auto"),
+      metrics,
+      note: formatDownsampleNote(stepMin, raw, config),
+      intraday: chronological.map((record) => seriesForRecord(record, { metrics, window: windowQuery, stepMin, dayStartCache })),
+    });
+  }
+  if (dataType === "series") {
+    const metrics = resolveRequestedMetrics(args.metrics, null);
+    const downsample = args.resolution === "auto" || args.bucket_minutes !== undefined;
+    const config = downsample ? readIntradayParams() : null;
+    const stepMin = downsample ? resolveStepMinutes(windowQuery.spanMinutes, args, config) : null;
+    const dayStartCache = downsample ? new Map() : null;
+    return withContext({
+      ...range,
+      ...(windowQuery.explicit ? { window: formatWindowMeta(windowQuery) } : {}),
+      ...(downsample ? {
+        step_min: stepMin,
+        resolution: args.bucket_minutes !== undefined ? "custom" : "auto",
+        note: formatDownsampleNote(stepMin, false, config),
+      } : {}),
+      series: records.map((record) => seriesForRecord(record, { metrics, window: windowQuery, stepMin, dayStartCache })),
+    });
+  }
   if (dataType === "body_battery") return withContext({ ...range, body_battery: bodyBattery(dataDir, days) });
   if (dataType === "training_load") return withContext({ ...range, training_load: trainingLoad(dataDir, days, args) });
   return withContext({ ...range, ...readingFields(records.map((record) => latestSeriesSample(record, "heart_rate")).find((sample) => sample !== null), "latest_heart_rate"), ...currentReadings, sleep_score: nullableNumber(latestSleepStats(todayRecord)?.sleep_score), today_steps: summaries.find((summary) => summary.date === today)?.steps ?? null, today_calories: summaries.find((summary) => summary.date === today)?.calories ?? null, recent_sleep_list: sleep, recent_sleep_stats_list: sleepStatsList(records), recent_workout_list: workoutEntries(records), summaries, body_battery: bodyBattery(dataDir, days), training_load: trainingLoad(dataDir, days, args) });
@@ -1561,25 +2038,48 @@ function buildSummaryText(records) {
   }).join("\n");
 }
 
+const HEALTH_READ_DESCRIPTION = [
+  "读取自托管手环健康数据。按需选择 data_type：",
+  "- current_status：紧凑当前状态（最新各指标与测量时间、latest_sleep 与 latest_main_sleep）；",
+  "- daily_summary / steps / heart_rate / workouts：按日摘要或专题统计；",
+  "- sleep：睡眠分段、手环夜间报告，以及非小睡会话的 sampled_vitals（跨午夜反查离散样本得到的夜间最低/最高心率时刻、最低血氧时刻与分桶心率曲线）；",
+  "- intraday（查看日内分时曲线首选）：默认按窗口跨度自适应降采样（≤2h→1m、≤6h→5m、≤12h→10m、≤24h→15m、≤3d→30m、>3d→60m），支持 metrics 筛选与 from/to 缩小到 ≤2 小时下钻 1 分钟明细；",
+  "- series：未聚合原始读数与离散事件流（体积大，强烈建议配合 metrics 与 from/to 或短 days）；",
+  "- body_battery / training_load / all：身体电量估算、训练负荷或不含 series 的综合视图。",
+  "严格数据语义（反幻觉契约）：",
+  "1. null、缺键、空数组或省略的分桶均表示无数据/未同步，严禁补 0、插值或编造；",
+  "2. sleep_stats.deep_part 是 0-100 深睡连续性得分，不是深睡分钟数或占比；",
+  "3. sleep_stats.*_day_to_baseline 是建立基线所需的佩戴天数，不是生理偏差；",
+  "4. summaries[].sleep.duration_min 是当日全部睡眠合计（可能含午睡），纯主睡眠（含起夜续睡）看 main_sleep_min，独立小睡看 nap_min；",
+  "5. sampled_vitals 来自离散同步样本，与手环原始 sleep_stats 口径独立，不可混用或覆盖，也不等同连续监测无低氧；",
+  "6. body_battery.estimated 为全历史累计标志，当日是否含估算看 daily[].estimated_minutes。",
+].join("\n");
+
 function createHealthMcpServer(dataDir) {
   const server = new McpServer({ name: "health", version: "1.1.0" });
-  server.tool("health_read", "读取健康数据：当前状态、步数、心率、睡眠、运动记录、每日摘要、带时间戳的原始序列、身体电量、训练负荷或完整数据。", {
-    data_type: z.enum(DATA_TYPES).optional(),
-    time_range: z.enum(TIME_RANGES).optional(),
-    heart_rate_detail: z.enum(HEART_RATE_DETAILS).optional(),
-    training_load_detail: z.enum(TRAINING_LOAD_DETAILS).optional(),
-    method: z.enum(TRAINING_LOAD_METHODS).optional(),
-    activity: z.string().optional(),
-    days: z.number().int().min(1).max(MAX_READ_DAYS).optional(),
+  server.tool("health_read", HEALTH_READ_DESCRIPTION, {
+    data_type: z.enum(DATA_TYPES).optional().describe("读取视图类型，默认 current_status。看日内曲线优先 intraday；原始未聚合数据用 series（建议配 metrics/from/to）。"),
+    time_range: z.enum(TIME_RANGES).optional().describe("预设时间范围：today（1天）或 three_days（3天，默认）。传入 days 或 from/to 时被覆盖。"),
+    days: z.number().int().min(1).max(MAX_READ_DAYS).optional().describe(`自定义读取最近 1～${MAX_READ_DAYS} 天（current_status 忽略）；优先于 time_range，传 from/to 时由时间窗决定。`),
+    heart_rate_detail: z.enum(HEART_RATE_DETAILS).optional().describe("仅用于 data_type=heart_rate：daily（默认，日统计）或 hourly（逐小时统计，不吐原始样本）。"),
+    sleep_detail: z.enum(SLEEP_DETAILS).optional().describe("仅用于含睡眠会话的视图（sleep/current_status/all）：curve（含 sampled_vitals.hr_curve；sleep/all 默认）或 summary（省略 hr_curve，仅留夜间心率/血氧极值统计；current_status 默认）。"),
+    metrics: z.array(z.enum(ALL_METRIC_KEYS)).min(1).optional().describe("仅用于 intraday/series：限定返回哪些序列键（如 ['heart_rate','stress','sleep_sessions']）。intraday 省略时默认 6 类数值曲线；series 省略时返回全部。"),
+    from: z.string().optional().describe("仅用于 intraday/series：起始时间（含）。支持带时区 ISO 8601、本地 'YYYY-MM-DD HH:MM(:SS)' 或 'YYYY-MM-DD'，仅读取所覆盖日期的日文件（跨午夜睡眠/运动需将醒来日/开始日含入时间窗）。"),
+    to: z.string().optional().describe("仅用于 intraday/series：结束时间（含）。格式同 from；仅传 from 时默认到当前时刻，仅传 to 时默认从该日零点起。跨度不可超过 62 天。"),
+    resolution: z.enum(RESOLUTIONS).optional().describe("仅用于 intraday/series：auto（按跨度自适应分桶，intraday 默认）或 raw（未聚合原始点，series 默认）。不可与 bucket_minutes 同用。"),
+    bucket_minutes: z.number().int().min(1).max(1440).optional().describe("仅用于 intraday/series：显式指定数值序列的分桶分钟数（1～1440），优先于 resolution='auto'，不可与 resolution='raw' 同用。"),
+    training_load_detail: z.enum(TRAINING_LOAD_DETAILS).optional().describe("仅用于 data_type=training_load：summary（默认）或 workouts（附带单场运动明细与覆盖率）。"),
+    method: z.enum(TRAINING_LOAD_METHODS).optional().describe("仅用于 data_type=training_load：trimp_average（默认）、trimp_integrated 或 device_load，三种口径独立计算。"),
+    activity: z.string().optional().describe("仅用于 data_type=training_load：按运动类型筛选独立训练负荷序列，不传则读取全部运动。"),
   }, async (args) => ({
-    content: [{ type: "text", text: JSON.stringify(readHealthToolResult(dataDir, args), null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(readHealthToolResult(dataDir, args)) }],
   }));
   server.tool(
     "health_wait_for_wake",
     "等待新的「睡眠中醒来」事件：夜里睡着后又醒、之后接着睡回去的时段，清醒时长达到 wake-notify.json 里的阈值（收尾那次起床不算，小睡不算）。手机把睡眠数据传上来时事件入库，后台按小时、每次解锁屏幕都会同步，所以半夜醒来通常几秒到一小时内到达。请求会一直挂到事件到达或超时。不传 since 表示只等这次调用之后新收到的事件；把上次返回的 next_since 传回来，可以补上断开期间收到的事件，不重不漏。",
     {
-      since: z.number().int().min(0).optional(),
-      timeout_seconds: z.number().int().min(0).optional(),
+      since: z.number().int().min(0).optional().describe("上次返回的 next_since 事件游标；不传则从当前最新游标起仅等待新事件。"),
+      timeout_seconds: z.number().int().min(0).optional().describe("最长等待秒数，默认读取 wake-notify.json 的 default_wait_seconds。"),
     },
     async (args) => {
       const params = readWakeNotifyParams();
@@ -1588,7 +2088,7 @@ function createHealthMcpServer(dataDir) {
         timeoutSeconds: args.timeout_seconds ?? params.default_wait_seconds,
         pollIntervalSeconds: params.poll_interval_seconds,
       });
-      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     },
   );
   return server;
