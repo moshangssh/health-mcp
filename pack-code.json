@@ -1,0 +1,7 @@
+{
+  "source_dir": ".",
+  "output": "code.xml",
+  "extensions": [".js", ".json", ".py", ".md", ".yml", ".yaml", ".sh", ".css", ".html"],
+  "exclude_dirs": ["node_modules", ".git", ".claude", "data"],
+  "exclude_files": ["package-lock.json", "pnpm-lock.yaml"]
+}
