@@ -33,51 +33,68 @@ openssl rand -hex 24   # → HEALTH_MCP_ACCESS_TOKEN（读取）
 | `HEALTH_MCP_ACCESS_TOKEN` | 读取门锁，AI 客户端用；**留空则任何人可读** |
 | `HEALTH_DATA_DIR` | 数据落盘目录，默认 `/var/lib/health-mcp` |
 | `HEALTH_MCP_PUBLIC_URLS` | 可选。对外域名白名单，多个逗号分隔；留空则不校验 Host |
-| `HEALTH_MCP_PORT` | 监听端口，默认 `3100` |
+| `HEALTH_MCP_PORT` | 监听端口，默认 `47831` |
 | `HEALTH_MCP_HOST` | 监听地址，默认 `127.0.0.1`（只回环，公网由反代 / Tunnel 转入）|
 | `HEALTH_TZ` | 按天落盘、睡眠按「醒来日期」归属、时间显示所用的时区，默认 `Asia/Shanghai` |
 
 ## 运行
 
 ```bash
-npm start        # 等价于 node health-server.js
+npm start        # 等价于 node health-server.js（Streamable HTTP）
+npm run start:stdio   # 等价于 node health-server.js --stdio（本地 stdio 模式）
+```
+
+本地客户端（Claude Desktop / Cursor / Claude Code）可直接用 stdio 启动（无需 `HEALTH_INGEST_TOKEN`，日志输出到 `stderr`）：
+
+```bash
+node health-server.js --stdio --data-dir /var/lib/health-mcp
 ```
 
 自测服务是否活着：
 
 ```bash
-curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
+curl http://127.0.0.1:47831/healthz   # 返回 {"ok":true,...}
 ```
 
-生产环境建议配成 systemd 服务（模板见 [`deploy/health-mcp.service`](deploy/health-mcp.service)），别用 `nohup` 裸跑。公网入口用 Caddy / Nginx 反代，或 Cloudflare Tunnel。**必须走 HTTPS**——token 和健康数据都在明文 body 里。
+生产环境建议配成 systemd 服务（模板见 [`deploy/health-mcp.service`](deploy/health-mcp.service)），以专用非特权用户运行，别用 `nohup` 或 `root` 裸跑：
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin health-mcp
+sudo install -d -o health-mcp -g health-mcp -m 0750 /var/lib/health-mcp
+sudo chown root:health-mcp /etc/health-mcp.env && sudo chmod 0640 /etc/health-mcp.env
+```
+
+公网入口用 Caddy / Nginx 反代，或 Cloudflare Tunnel。**必须走 HTTPS**——token 和健康数据都在明文 body 里。
 
 ## MCP 工具
 
-服务暴露两个工具：读取的 `health_read`，和等待夜醒的 `health_wait_for_wake`（见本节末尾）。先看 `health_read`：
+服务通过 `McpServer` 的 `registerTool` 暴露 6 个按主题拆分的只读查询工具与 1 个夜醒等待工具（`health_wait_for_wake`，见本节末尾）。所有只读查询工具均标注 `readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false`（`health_wait_for_wake` 为长轮询，设 `idempotentHint: false`），6 条核心口径与反幻觉数据语义契约统一提升至服务端 `instructions`。
 
-- `data_type`：`current_status`、`steps`、`heart_rate`、`sleep`、`workouts`、`daily_summary`、`series`、`intraday`、`body_battery`、`training_load`、`all`
-- `time_range`：`today` 或 `three_days`
-- `days`：除 `current_status` 外可自定义读取 1～62 天；传入后优先于 `time_range`（传入 `from`/`to` 时由时间窗决定）
-- `heart_rate_detail`：仅用于 `heart_rate`，可选 `daily` 或 `hourly`；小时模式只返回每小时统计，不返回原始样本
-- `sleep_detail`：仅用于含睡眠会话的视图（`sleep`/`current_status`/`all`），可选 `curve`（附带 `sampled_vitals.hr_curve`；`sleep`/`all` 默认）或 `summary`（省略曲线，仅留夜间心率/血氧极值统计；`current_status` 默认）
-- `metrics`、`from`、`to`、`resolution`、`bucket_minutes`：仅用于 `intraday` 与 `series`，见下
-- `method`、`activity`、`training_load_detail`：仅用于 `training_load`，见下
+| 工具名 | 对应主题 | 专属参数 |
+| --- | --- | --- |
+| `health_get_status` | 今日最新体征、步数/热量与最近睡眠概览 | `sleep_detail?`（`summary` \| `curve`，默认 `summary`） |
+| `health_get_daily` | 按日摘要、运动列表与身体电量 | `days?`（1～62，默认 3）、`include?`（`["summary","workouts","body_battery"]`，默认 `["summary"]`） |
+| `health_get_heart_rate` | 心率日/小时统计与窗口最新采样 | `days?`、`detail?`（`daily` \| `hourly`，默认 `daily`） |
+| `health_get_sleep` | 睡眠会话、`sampled_vitals` 与夜间报告 | `days?`、`detail?`（`curve` \| `summary`，默认 `curve`） |
+| `health_get_timeseries` | 日内自适应分时曲线或未聚合原始序列 | `from?`、`to?`、`days?`、`metrics?`、`resolution?`（`auto` \| `raw`，默认 `auto`）、`bucket_minutes?`（不可与 `resolution: "raw"` 同用） |
+| `health_get_training_load` | 全历史递推训练负荷（CTL/ATL/TSB） | `days?`、`detail?`（`summary` \| `workouts`，默认 `summary`）、`method?`、`activity?` |
+| `health_wait_for_wake` | 长轮询等待新的夜醒事件 | `since?`、`timeout_seconds?` |
 
-不传参数时返回紧凑的当前状态（含 `latest_sleep` 与 `latest_main_sleep`，后者优先非续睡主段，避免白天小睡或短续睡遮蔽主夜睡眠）。`daily_summary` 每天包含步数、卡路里、距离、心率、静息心率、血氧、
-压力、HRV、体温、睡眠分数、睡眠摘要和手环的夜间报告（睡眠摘要除各阶段分钟数外还带 `main_sleep_min`——不含独立小睡、含起夜续睡——以及当日睡眠的
-`start`/`end` 和服务端写入它的 `updated_at`）；`current_status` 额外给出各指标当天最新一次读数；`workouts`
-返回最近的运动记录（类型、起止、时长、距离、卡路里、步数、活动时长、平均/最大/最小心率、心率区间分布、配速、步频、workout load、有氧训练效果、恢复时间；字段名自带单位。这里只有手环真会报的字段——跑姿、游泳、跳绳、骑行功率、海拔爬升不上传，因为手环没有对应传感器，App 侧也就不会发）。`all` 返回这份当前状态，外加 `summaries`、`recent_sleep_list`、`recent_sleep_stats_list`、`recent_workout_list`、`body_battery` 和 `training_load`；**不含 `series`**——原始序列体积大（见下），要它得单独按 `data_type: intraday` 或 `series` 取。MCP 返回使用紧凑 JSON（无多余缩进空格），同时在 `health_read` 工具描述与参数 schema 中内嵌核心口径与反幻觉契约。
+`health_get_status` 返回紧凑的当前状态（含今日步数/热量、各指标当天最新读数，以及 `latest_sleep` 与 `latest_main_sleep`，后者优先非续睡主段，避免白天小睡或短续睡遮蔽主夜睡眠）。`health_get_daily` 默认 `include: ["summary"]` 返回 `summaries`（每天包含步数、卡路里、距离、心率、静息心率、血氧、
+压力、HRV、体温、睡眠分数、睡眠摘要和手环的夜间报告；睡眠摘要除各阶段分钟数外还带 `main_sleep_min`——不含独立小睡、含起夜续睡——以及当日睡眠的
+`start`/`end` 和服务端写入它的 `updated_at`）；按需在 `include` 中加入 `workouts`（返回 `recent_workout_list`：最近的运动记录，含类型、起止、时长、距离、卡路里、步数、活动时长、平均/最大/最小心率、心率区间分布、配速、步频、workout load、有氧训练效果、恢复时间；字段名自带单位，仅上传手环真实支持的字段）或 `body_battery`（返回 `body_battery`：身体电量估算）。`health_get_timeseries` 负责读取日内分时曲线或未聚合原始序列，默认自适应降采样，并在 Schema 层阻止 `resolution: "raw"` 与 `bucket_minutes` 同时传入。支持 `days` 的查询工具均接受 1～62、默认 3 天（`health_get_timeseries` 传入 `from`/`to` 时由时间窗决定）。MCP 返回使用紧凑 JSON（无多余缩进空格）。
 
-每个返回都带 `last_ingest_at`：窗口内服务端最后一次收到任何上传的时刻。它由上传写入时记下，
+每个查询返回都带 `last_ingest_at`：窗口内服务端最后一次收到任何上传的时刻。它由上传写入时记下，
 不是从各指标的时间戳推断的；窗口内没有任何上传时为 `null`。它只表示收到过上传，不保证各项指标
 都有最新测量。上线前写下的日文件要到该日首次再收到数据才带这个戳。
 
-`current_status` 的心率、血氧、压力、HRV、体温均附带对应的 `*_at`（如 `heart_rate_at`、`stress_at`），
-表示该数值的采样时间，统一为 ISO 8601 UTC；当天无读数时数值和时间均为 `null`。`all` 的当天心率
-对应 `today_heart_rate_at`，其他指标同名；`heart_rate` 和 `all` 的窗口最新心率对应 `latest_heart_rate_at`。
+`health_get_status` 的心率、血氧、压力、HRV、体温均附带对应的 `*_at`（如 `heart_rate_at`、`stress_at`），
+表示该数值的采样时间，统一为 ISO 8601 UTC；当天无读数时数值和时间均为 `null`。`health_get_heart_rate`
+返回窗口内最新心率（`latest_heart_rate` 与 `latest_heart_rate_at`）及按日统计 `daily_summaries`（最高/最低/均值/静息心率），
+传 `detail: "hourly"` 时额外返回逐小时统计 `hourly_summaries`（只返回每小时统计，不返回原始样本）。
 重传旧数据不会把这些测量时间更新为上传时间。
 
-`sleep` 返回最近的睡眠会话（类型、起止、时长，以及深睡/浅睡/REM/清醒分钟数。时长是睡着的时间，
+`health_get_sleep` 返回最近的睡眠会话 `recent_sleep_list`（类型、起止、时长，以及深睡/浅睡/REM/清醒分钟数。时长是睡着的时间，
 不含清醒，清醒分钟数单独给，两者相加就是这段睡眠在床上的跨度。起止给两份：`start`/`end` 是
 `M/D HH:MM` 的本地可读形式，`start_at`/`end_at` 是 ISO 8601，要精确比对时刻用后者。没有分阶段
 数据的会话，深睡/浅睡/REM/清醒均为 `null`，不拿当天的合计顶替）和手环自己的夜间报告列表
@@ -87,7 +104,7 @@ curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
 具体口径尚未确认；可选字段仅在手环上报时出现，负数哨兵不上传）。
 小睡（`type: nap`）只给起止和时长，不带夜间各阶段的分钟数或 `sampled_vitals`。
 
-非小睡睡眠会话附带 `sampled_vitals`（`source: "discrete_samples"`）：服务端按 `[start_at, end_at]` 反查已同步的离散心率与血氧样本（跨午夜会话自动只读回溯前一日文件，不改变查询窗口或 `last_ingest_at`），计算夜间 `heart_rate`（`min`/`min_at`/`min_local`/`max`/`max_at`/`max_local`/`avg`/`sample_count`）、`spo2`（`min`/`min_at`/`min_local`/`max`/`avg`/`sample_count`）以及按 `sleep.json` 的 `hr_curve_interval_minutes`（缺省默认 15 分钟，显式配置须为 1～1440 正整数）分桶的整晚 `hr_curve`（`[{t, hr, min, max, n}]`）。无样本时输出 `null` / `[]`，不补 0；极值并列取最早出现时刻。`sampled_vitals` 与手环原生 `sleep_stats` 口径独立、互不覆盖；`sleep`/`all` 传 `sleep_detail: "summary"` 可省略 `hr_curve`，`current_status` 默认 `summary`（需要整晚曲线时传 `sleep_detail: "curve"`）。
+非小睡睡眠会话附带 `sampled_vitals`（`source: "discrete_samples"`）：服务端按 `[start_at, end_at]` 反查已同步的离散心率与血氧样本（跨午夜会话自动只读回溯前一日文件，不改变查询窗口或 `last_ingest_at`），计算夜间 `heart_rate`（`min`/`min_at`/`min_local`/`max`/`max_at`/`max_local`/`avg`/`sample_count`）、`spo2`（`min`/`min_at`/`min_local`/`max`/`avg`/`sample_count`）以及按 `sleep.json` 的 `hr_curve_interval_minutes`（缺省默认 15 分钟，显式配置须为 1～1440 正整数）分桶的整晚 `hr_curve`（`[{t, hr, min, max, n}]`）。无样本时输出 `null` / `[]`，不补 0；极值并列取最早出现时刻。`sampled_vitals` 与手环原生 `sleep_stats` 口径独立、互不覆盖；`health_get_sleep` 默认 `detail: "curve"`（附带 `hr_curve`），传 `detail: "summary"` 可省略 `hr_curve`；`health_get_status` 默认 `sleep_detail: "summary"`，需要整晚曲线时传 `sleep_detail: "curve"`。
 
 起夜后继续睡的关联规则与夜间心率曲线分桶间隔在根目录 `sleep.json`，每次读取重新加载：同一醒来日内，后一段与紧邻的
 前段睡眠间隔不超过 `continuation_max_gap_minutes`（默认 90 分钟，包含边界），且在本地
@@ -100,7 +117,7 @@ curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
 间隔不加入睡眠时长或已确认清醒时长，也不凭空产生夜醒通知。原始 `nap` 阶段在续睡中作为
 `unclassified_sleep_minutes` 返回；整段未分期时深/浅/REM 为 `null`，混合阶段保留已记录的分钟数。
 每日摘要的 `nap_min` 排除这些续睡分钟，另以 `unclassified_min` 给出；总睡眠时长仍是各段之和。
-历史记录直接适用，`series` 与磁盘上的原始会话及阶段保持原样。
+历史记录直接适用，`health_get_timeseries` 返回的 `sleep_sessions` 与磁盘上的原始会话及阶段保持原样。
 
 睡眠评分统一来自夜间报告的 `sleep_stats[].sleep_score`；摘要和当前状态先按报告的入睡/醒来时间对应
 当天的原始睡眠会话，取最新夜间会话的报告，小睡报告保留在明细中。续睡关联不扩展报告的起止
@@ -112,19 +129,11 @@ curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
 次数、时长、RDI、`*_day_to_baseline` 等字段里的有效 `0` 保留。这些读取处理不会改写历史文件。
 读取结果可能附带 `cycle` 经期上下文和 `profile` 个人资料。
 
-`intraday` 是查看日内分时曲线的首选视图：默认按查询跨度从根目录 [`intraday.json`](intraday.json) 的阶梯自适应降采样（≤2 小时 1 分钟、≤6 小时 5 分钟、≤12 小时 10 分钟、≤24 小时 15 分钟、≤3 天 30 分钟、>3 天 60 分钟，每次调用重新加载），默认只返回 6 类数值曲线（`heart_rate`、`steps`、`spo2`、`stress`、`hrv`、`temperature`），按日期升序排列；步数按桶求和输出 `{t, sum}`，其余数值曲线输出 `{t, avg, min, max, n}`，空桶省略（代表无样本而非 0）。返回体带 `window`、`step_min`、`resolution`、`metrics` 与简洁 `note`；想看异常段 1 分钟明细时，缩小 `from`/`to` 到 ≤2 小时或传 `resolution: "raw"`，也可传 `bucket_minutes` 显式指定分桶宽度（不可与 `resolution: "raw"` 同用）。
+`health_get_timeseries` 用于查看日内分时曲线或未聚合的原始带时间戳序列，按日期升序放在返回体的 `timeseries` 数组中，并附带 `window`、`step_min`（`raw` 时为 `null`）、`resolution`（`auto` / `custom` / `raw`）、`metrics` 与简洁 `note`。未传 `from`/`to` 时按 `days` 读取最近 1～62 天（默认 3 天）；传入 `from`/`to`（支持带时区 ISO 8601、本地 `YYYY-MM-DD HH:MM(:SS)` 或 `YYYY-MM-DD`；仅传 `from` 时默认到当前时刻，仅传 `to` 时默认从该日零点起）时自动定位所覆盖日期的历史日文件，跨度不超过 62 天（跨午夜睡眠/运动分别按醒来日/开始日落盘，查询时需将对应日期含入时间窗）。默认 `resolution: "auto"` 按查询跨度从根目录 [`intraday.json`](intraday.json) 的阶梯对数值曲线自适应降采样（≤2 小时 1 分钟、≤6 小时 5 分钟、≤12 小时 10 分钟、≤24 小时 15 分钟、≤3 天 30 分钟、>3 天 60 分钟，每次调用重新加载）；步数按桶求和输出 `{t, sum}`，其余 5 类数值曲线输出 `{t, avg, min, max, n}`，空桶省略（代表无样本而非 0）。想看异常段 1 分钟明细时，缩小 `from`/`to` 到 ≤2 小时或传 `bucket_minutes: 1`（`bucket_minutes` 支持 1～1440，优先于 `resolution: "auto"`）；需要未聚合的原始采样点时传 `resolution: "raw"`（不可与 `bucket_minutes` 同用）。
 
-`series` 返回窗口内每天的原始带时间戳读数，默认不做聚合（保留完全向后兼容）；现同样支持 `metrics`（按需限定序列键，如 `["heart_rate","stress","sleep_sessions"]`）、`from`/`to`（支持带时区 ISO 8601、本地 `YYYY-MM-DD HH:MM(:SS)` 或 `YYYY-MM-DD`，自动定位所覆盖日期的历史日文件，跨度不超过 62 天；跨午夜睡眠/运动分别按醒来日/开始日落盘，查询时需将对应日期含入时间窗），以及可选的 `resolution: "auto"` / `bucket_minutes`（不可与 `resolution: "raw"` 同用）。原始序列键包括：`heart_rate`（`bpm`）、`steps`、
-`resting_heart_rate`、`spo2`、`stress`（含 `level`）、`hrv`、`temperature`，
-`sleep_stats`（每段睡眠报告一条，含小睡）、`emotions`（`valence`/`arousal` 是 0–100 的连续值，`status` 是手环自己的
-分类码，各级含义未定义）、`sleep_apnea`（`level` 取 1–4，同样只有等级没有各级含义），
-以及 `sleep_sessions` 的逐段 `stages`（`stage`/`start`/`end`/`duration_seconds`）。`workouts`
-保留运动原始对象及 `heart_rate: [{timestamp, value}]`，含运动后恢复心率；`heart_rate_coverage`
-保留原始活动历史的心率覆盖区间；`steps_bucket_seconds` 表示已知的步数桶粒度。`workouts` 专用读取仍是
-紧凑摘要，高频明细在 `series` 中。某天没有的序列不出现。
-除上述睡眠报告的历史规范化外，数值口径与落盘一致，怎么分析由调用方决定。注意体积：不筛选的全量 `series` 本机实测 5 天约 300 KB，拉长窗口时优先改用 `intraday` 或配合 `metrics` 与 `from`/`to`。
+**不传 `metrics` 时（包括 `resolution: "raw"`）默认仅返回 6 类数值曲线**（`heart_rate`、`steps`、`spo2`、`stress`、`hrv`、`temperature`），而非全量 13 类；需要其余序列时通过 `metrics` 显式指定（如 `["heart_rate", "stress", "sleep_sessions"]`）。全部 13 个可选序列键除上述 6 类默认数值曲线（原始采样下 `heart_rate` 含 `bpm`、`stress` 含 `level`）外，还包括 7 类按需请求的原始序列：`resting_heart_rate`、`sleep_stats`（每段睡眠报告一条，含小睡）、`emotions`（`valence`/`arousal` 是 0–100 的连续值，`status` 是手环自己的分类码，各级含义未定义）、`sleep_apnea`（`level` 取 1–4，同样只有等级没有各级含义）、`sleep_sessions`（含逐段 `stages`：`stage`/`start`/`end`/`duration_seconds`）、`workouts`（保留运动原始对象及 `heart_rate: [{timestamp, value}]`，含运动后恢复心率）和 `heart_rate_coverage`（保留原始活动历史的心率覆盖区间）。这 7 类非分桶序列在 `resolution: "auto"` 下同样按时间窗原样返回；`resolution: "raw"` 且包含 `steps` 时额外附带 `steps_bucket_seconds` 表示已知的步数桶粒度。`health_get_daily(include: ["workouts"])` 返回的是紧凑运动摘要，带秒级心率的高频明细需通过 `health_get_timeseries(metrics: ["workouts"])` 读取。某天没有的序列不出现；除上述睡眠报告的历史规范化外，原始序列数值口径与落盘一致，怎么分析由调用方决定。注意体积：多指标 `resolution: "raw"` 返回体积较大（本机实测 5 天全量 13 类约 300 KB），拉长窗口时优先使用默认 `resolution: "auto"`，读取原始点时配合 `metrics` 与窄时间窗 `from`/`to`。
 
-`body_battery` 返回仿佳明身体电量的储能估算：`level`（当前电量）、`as_of`（已计算到的数据时刻），
+`health_get_daily` 在 `include` 中传入 `"body_battery"` 时返回的 `body_battery` 是仿佳明身体电量的储能估算：`level`（当前电量）、`as_of`（已计算到的数据时刻），
 `initial`（第一晚入睡时的配置初值，`source: configured`，不是测量值），`daily`（每天最高、最低、
 累计充电、累计耗电、缺测估算分钟数），`events`（睡眠、活动、未佩戴、缺测估算、高压力时段）和 `curve`。
 时间通常显示到分钟，非整分钟的起止和终点保留秒及非零毫秒。`max_heart_rate_setting` 是配置最大心率，
@@ -148,14 +157,14 @@ curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
 当时的值，既不充电也不消耗，也不计入缺测估算。`observed` 覆盖表示手环仍在测量，此时不判未佩戴；
 静默达到 `unworn_max_minutes` 后转为 `sync_gap`，按低强度耗电估算。重新出现心率或步数活动即结束该事件。
 
-算法从有记录的第一晚入睡开始，**从不按天重置**，所以每次调用都会重算全部历史，
-`days` / `time_range` 只决定输出显示多少天。区间按新读数、读数过期、覆盖区间、每个睡眠阶段的边界、
+算法从有记录的第一晚入睡开始，**从不按天重置**，始终基于全历史递推（数据或配置变动自动失效重算），
+`days` 只决定输出显示多少天。区间按新读数、读数过期、覆盖区间、每个睡眠阶段的边界、
 曲线点和**当地午夜**切分，只积分 `[起点, 终点)` 的实际时长，不足一分钟按比例计算；日期归属由当地
 午夜本身决定，不依赖切分粒度，所以 `curve_interval_minutes` 取什么值、时区偏移是多少都不会把跨日的
 充放电记错一天。曲线起点是初始电量，其他点表示已积分到该时刻，事件不会越过 `as_of`。每日收支记录
 受电量上下限约束后的实际变化。
 
-小睡（手环打了 `nap` 阶段且未关联为续睡、或整段只有清醒阶段的会话，判据与 `sleep` 一节相同）按以下方式处理：
+小睡（手环打了 `nap` 阶段且未关联为续睡、或整段只有清醒阶段的会话，判据与 `health_get_sleep` 一节相同）按以下方式处理：
 落在小睡里的时刻按普通清醒区间算，有低压力读数用休息速率充电，不产生 `sleep` 事件，也不计入
 `sleep_recovery`；小睡既不起算曲线，也不由它收尾。记录里只有小睡、一次夜睡都没有时，与没有睡眠
 记录一样不给出电量。
@@ -227,10 +236,10 @@ curl http://127.0.0.1:3100/healthz   # 返回 {"ok":true,...}
 [`sleep.json`](sleep.json) 里，日内自适应降采样阶梯在 [`intraday.json`](intraday.json) 里。六个参数文件在容器里都挂了只读卷，
 改完不用重启、也不用重建镜像（升级部署时注意同步更新宿主机 `sleep.json` 并新增 `intraday.json` 挂载）。
 
-`training_load` 返回训练负荷：由已入库运动算出的每日负荷，以及在该负荷上按指数时间常数递推的
-CTL、ATL、TSB 和 7 天 Ramp Rate。参数为 `method`（`trimp_average` 默认、`trimp_integrated`、`device_load`）、
-`activity`（按运动类型读取，默认全部运动）和 `training_load_detail`（`summary` 默认、`workouts` 附带单场明细）。
-返回结构分四块：
+`health_get_training_load` 返回训练负荷（位于返回体的 `training_load` 字段）：由已入库运动算出的每日负荷，
+以及在该负荷上按指数时间常数递推的 CTL、ATL、TSB 和 7 天 Ramp Rate。参数为 `days`（1～62，默认 3）、
+`method`（`trimp_average` 默认、`trimp_integrated`、`device_load`）、`activity`（按运动类型读取，默认全部运动）和
+`detail`（`summary` 默认、`workouts` 附带单场明细）。`training_load` 返回结构分四块：
 
 | 部分 | 内容 |
 | --- | --- |
@@ -279,8 +288,8 @@ RampRate_d = CTL_d − CTL_{d−7}       不足七天为 null
 静息心率取运动开始日当天的一条，当日没有则沿用最近一个更早的日期，不用全天最低心率代替；早于全部
 历史记录的日期没有可用基线，对应的两种 TRIMP 标记为不可计算。
 
-从本地最早运动日期起、以配置中明确声明的零初值递推，每次读取重算全历史，所以补传、同开始时间的修正
-和改配置都自然生效，不需要缓存失效机制；`days` 只决定返回多少天，不改变同一天的结果。`activities` 里每个
+从本地最早运动日期起、以配置中明确声明的零初值递推，始终基于全历史计算（数据或配置变动自动失效重算），所以补传、同开始时间的修正
+和改配置都自然生效；`days` 只决定返回多少天，不改变同一天的结果。`activities` 里每个
 运动类型的序列从该类型自己的首场运动起算，是它独立的 CTL/ATL，不是全身负荷的一部分。全历史没有已入库
 运动时返回 `null`。
 
@@ -295,7 +304,24 @@ RampRate_d = CTL_d − CTL_{d−7}       不足七天为 null
 body 里，服务端收到后提到独立的 `profile.json`，读取时挂在结果顶层。App 只发填过的字段，
 没填的键不出现。
 
-MCP 入口 `https://你的域名/mcp`（Streamable HTTP）。若设了读取 token，客户端请求头需加 `Authorization: Bearer <读取token>`。
+MCP 入口 `https://你的域名/mcp`（Streamable HTTP，支持 `POST` / `GET` SSE / `DELETE`）。若设了读取 token，客户端请求头需加 `Authorization: Bearer <读取token>`。
+
+### MCP Resources 与 Prompts
+
+除工具外，服务端通过 `registerResource` 与 `registerPrompt` 提供只读上下文资源和常用分析工作流模板：
+
+| Resource URI | MIME Type | 说明 |
+| --- | --- | --- |
+| `health://profile` | `application/json` | 用户体征档案（未上传时为 `null`） |
+| `health://status/latest` | `application/json` | 最新紧凑状态快照（等价于 `health_get_status` 默认视图） |
+| `health://semantics` | `text/markdown` | 数据口径与反幻觉规则说明 |
+| `health://day/{date}` | `application/json` | 单日结构化摘要模板（`YYYY-MM-DD`，支持列表与日期补全） |
+
+| Prompt | 可选参数 | 编排工作流 |
+| --- | --- | --- |
+| `morning_briefing` | 无 | `health_get_status` + `health_get_sleep(days: 3)` + `health_get_daily(days: 3)`，输出恢复评估与今日建议 |
+| `weekly_training_report` | `activity?` | `health_get_training_load(days: 28, detail: "workouts")` + `health_get_daily(days: 7)`，分析负荷趋势与过度训练风险 |
+| `sleep_deep_dive` | `date?` | 先查 `health_get_sleep(detail: "curve")`（指定日期时先读 `health://day/{date}`），再对异常时段用 `health_get_timeseries` 下钻 1 分钟明细 |
 
 ### health_wait_for_wake
 
@@ -303,7 +329,7 @@ MCP 入口 `https://你的域名/mcp`（Streamable HTTP）。若设了读取 tok
 [`wake-notify.json`](wake-notify.json) 里的 `min_awake_minutes`（默认 5 分钟）。天亮那次收尾的醒来是起床，
 不算；小睡也不算。事件在手机把睡眠数据传上来时入库——后台按小时、每次解锁屏幕也同步一次——所以
 半夜醒来通常几秒到一小时内到达。请求一直挂到事件到达或超时，于是「拉取」在客户端看来就是「推送」，
-不需要客户端支持服务端主动通知（Streamable HTTP 入口只收 POST，本来也没有推送通道）。
+不需要客户端强依赖服务端主动推送通道。
 
 参数只有两个：`since`（整数游标，可选）和 `timeout_seconds`（可选，默认 `default_wait_seconds`）。
 不传 `since` 表示只等这次调用之后新收到的事件；把上次返回的 `next_since` 传回来，就能取到断开期间
