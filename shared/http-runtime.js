@@ -8,11 +8,36 @@
 // 关系：buildAllowedHosts 原本在 memory/journal/mixue/xhs 各有一份几乎相同的实现；
 // mountMcpEndpoint 的原型是 xhs-server.js 里的本地 registerMcpEndpoint。
 
+const { AsyncLocalStorage } = require("node:async_hooks");
 const crypto = require("node:crypto");
 const { StreamableHTTPServerTransport } = require("@modelcontextprotocol/sdk/server/streamableHttp.js");
 const { isInitializeRequest } = require("@modelcontextprotocol/sdk/types.js");
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,100}$/;
+const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_MAX_SESSIONS = 100;
+const requestAbortStorage = new AsyncLocalStorage();
+
+function getRequestAbortSignal() {
+  return requestAbortStorage.getStore();
+}
+
+async function runWithRequestAbort(res, fn) {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort(new Error("Client disconnected"));
+  };
+  if (res.destroyed || (res.closed && !res.writableEnded)) {
+    controller.abort(new Error("Client disconnected"));
+  } else {
+    res.once("close", onClose);
+  }
+  try {
+    return await requestAbortStorage.run(controller.signal, fn);
+  } finally {
+    res.off("close", onClose);
+  }
+}
 
 function redactText(value) {
   return String(value == null ? "" : value)
@@ -42,6 +67,13 @@ function errorFields(error) {
   const fields = { error_name: redactText(error.name || "Error") };
   if (error.code !== undefined) fields.error_code = redactText(error.code);
   return fields;
+}
+
+function isEventStreamResponse(res) {
+  if (!res.headersSent || res.statusCode !== 200) return false;
+  const contentType = res.getHeader?.("content-type");
+  const value = Array.isArray(contentType) ? contentType.join(",") : String(contentType || "");
+  return /^text\/event-stream(?:\s*;|$)/i.test(value.trim());
 }
 
 function defaultLogWriter(entry) {
@@ -107,7 +139,9 @@ function installRequestObservability(app, { service, logger = defaultLogWriter, 
     };
 
     res.once("finish", () => finish(false));
-    res.once("close", () => { if (!res.writableEnded) finish(true); });
+    res.once("close", () => {
+      if (!res.writableEnded) finish(!(req.method === "GET" && isEventStreamResponse(res)));
+    });
     next();
   });
   return app;
@@ -132,57 +166,206 @@ function buildAllowedHosts(publicUrl) {
   return [...hosts];
 }
 
-// 把「path 上的 POST（StreamableHTTP session 样板）+ 其它方法返回 405」挂到 app 上。
+// 把「path 上的 POST / GET / DELETE（StreamableHTTP session 样板）+ 其它方法返回 405」挂到 app 上。
 //
 // - createServer：每次初始化新 session 时调用，返回该服务自己的 McpServer 实例。
 //   调用方用箭头函数闭包捕获自己的 store/reader/orderService，例如
 //   `createServer: () => createServer(store)`。
-// - middleware：这条路径各自的门卫（鉴权 / 限流），按顺序作用于 POST 与兜底的 405。
-// - 每次调用各自持有一份 transports Map，因此同一个 app 上挂多条路径时 session 互相隔离。
-function mountMcpEndpoint(app, { path = "/mcp", middleware = [], createServer }) {
-  const transports = new Map();
+// - middleware：这条路径各自的门卫（鉴权 / 限流），按顺序作用于 POST、GET、DELETE 与兜底的 405。
+// - sessionIdleTtlMs / maxSessions：防止短连接客户端反复重连不发 DELETE 导致 session + McpServer
+//   滞留内存；空闲超期或触达上限时只淘汰 inFlight === 0 的会话。GET SSE 长连接不计入 inFlight，
+//   以免长期挂起的通知通道阻塞空闲回收（会话被回收时 transport.close() 会自动关闭 SSE 流）。
+// - 每次调用各自持有一份 sessions Map，因此同一个 app 上挂多条路径时 session 互相隔离。
+function mountMcpEndpoint(app, {
+  path = "/mcp",
+  middleware = [],
+  createServer,
+  sessionIdleTtlMs = DEFAULT_SESSION_IDLE_TTL_MS,
+  maxSessions = DEFAULT_MAX_SESSIONS,
+  now = Date.now,
+}) {
+  const sessions = new Map();
+  let pendingInits = 0;
+  let sweepTimer = null;
+
+  const stopSweepIfEmpty = () => {
+    if (sessions.size === 0 && sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
+  };
+
+  const closeEntry = (id, entry) => {
+    if (sessions.get(id) === entry) sessions.delete(id);
+    // transport.close() 会由 SDK 链式触发 Protocol._onclose() 解绑 McpServer；
+    // 不要在 transport.onclose 里反向调 server.close()（此时 Protocol._transport 尚未清空，会递归）。
+    entry.transport.close().catch(() => {});
+  };
+
+  const evictExpired = () => {
+    const cutoff = now() - sessionIdleTtlMs;
+    for (const [id, entry] of sessions) {
+      if (entry.inFlight === 0 && entry.lastActiveAt <= cutoff) closeEntry(id, entry);
+    }
+    stopSweepIfEmpty();
+  };
+
+  const evictOneIdle = () => {
+    for (const [id, entry] of sessions) {
+      if (entry.inFlight === 0) {
+        closeEntry(id, entry);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const ensureSweepTimer = () => {
+    if (sweepTimer || !(sessionIdleTtlMs > 0) || !Number.isFinite(sessionIdleTtlMs)) return;
+    sweepTimer = setInterval(evictExpired, Math.max(10, Math.min(60_000, sessionIdleTtlMs)));
+    sweepTimer.unref();
+  };
+
+  const touch = (id, entry) => {
+    entry.lastActiveAt = now();
+    if (sessions.get(id) === entry) {
+      sessions.delete(id);
+      sessions.set(id, entry);
+    }
+  };
+
+  const sendSessionError = (res, missingSession) => {
+    // session 只活在进程内存里，服务一重启就全没了，而客户端手上还留着重启前的
+    // Mcp-Session-Id。规范对这种请求要求 404：客户端收到 404 才会丢掉旧 session、
+    // 重新发一次不带 session 的 initialize。返回 400 会被理解成"这次请求本身有问题"，
+    // 于是客户端抱着同一个失效 session 一直重试，表现为连接页反复报错却永远连不上
+    // （服务重启后尤其容易出现：每次都完整重新握手的客户端无感，而复用旧 session
+    // 的客户端会一直卡在失效 session 上）。
+    // 只有既没带 session、又不是 initialize 的请求才是客户端自己的问题，仍然 400。
+    res.status(missingSession ? 400 : 404).json({
+      jsonrpc: "2.0",
+      error: missingSession
+        ? { code: -32000, message: "No valid session" }
+        : { code: -32001, message: "Session not found" },
+      id: null,
+    });
+  };
+
+  const sendInternalError = (req, res, error) => {
+    if (typeof req.logError === "function") req.logError(error, { event: "mcp_request_error" });
+    if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
+  };
+
   app.post(path, ...middleware, async (req, res) => {
     try {
+      evictExpired();
       const sessionId = req.headers["mcp-session-id"];
-      let transport = sessionId && transports.get(sessionId);
-      if (!transport && !sessionId && isInitializeRequest(req.body)) {
-        transport = new StreamableHTTPServerTransport({
-          sessionIdGenerator: crypto.randomUUID,
-          enableJsonResponse: true,
-          onsessioninitialized: (id) => transports.set(id, transport),
-        });
-        transport.onclose = () => { if (transport.sessionId) transports.delete(transport.sessionId); };
-        await createServer().connect(transport);
-      }
-      if (!transport) {
-        // session 只活在进程内存里，服务一重启就全没了，而客户端手上还留着重启前的
-        // Mcp-Session-Id。规范对这种请求要求 404：客户端收到 404 才会丢掉旧 session、
-        // 重新发一次不带 session 的 initialize。返回 400 会被理解成"这次请求本身有问题"，
-        // 于是客户端抱着同一个失效 session 一直重试，表现为连接页反复报错却永远连不上
-        // （服务重启后尤其容易出现：每次都完整重新握手的客户端无感，而复用旧 session
-        // 的客户端会一直卡在失效 session 上）。
-        // 只有既没带 session、又不是 initialize 的请求才是客户端自己的问题，仍然 400。
-        const missingSession = !sessionId;
-        res.status(missingSession ? 400 : 404).json({
-          jsonrpc: "2.0",
-          error: missingSession
-            ? { code: -32000, message: "No valid session" }
-            : { code: -32001, message: "Session not found" },
-          id: null,
-        });
+      const existing = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+      if (existing) {
+        existing.inFlight += 1;
+        touch(sessionId, existing);
+        try {
+          await runWithRequestAbort(res, () => existing.transport.handleRequest(req, res, req.body));
+        } finally {
+          existing.inFlight = Math.max(0, existing.inFlight - 1);
+          touch(sessionId, existing);
+        }
         return;
       }
-      await transport.handleRequest(req, res, req.body);
+      if (!sessionId && isInitializeRequest(req.body)) {
+        while (sessions.size + pendingInits >= maxSessions && evictOneIdle()) {}
+        if (sessions.size + pendingInits >= maxSessions) {
+          res.status(503).json({
+            jsonrpc: "2.0",
+            error: { code: -32000, message: "Too many active sessions" },
+            id: null,
+          });
+          return;
+        }
+        pendingInits += 1;
+        let promoted = false;
+        let sessionKey = null;
+        const entry = { transport: null, lastActiveAt: now(), inFlight: 1 };
+        const releasePending = () => {
+          if (!promoted) {
+            promoted = true;
+            pendingInits -= 1;
+          }
+        };
+        const removeSession = (id) => {
+          const key = id || sessionKey || transport.sessionId;
+          if (key && sessions.get(key) === entry) sessions.delete(key);
+          stopSweepIfEmpty();
+        };
+        const transport = new StreamableHTTPServerTransport({
+          sessionIdGenerator: crypto.randomUUID,
+          enableJsonResponse: true,
+          onsessioninitialized: (id) => {
+            releasePending();
+            sessionKey = id;
+            entry.lastActiveAt = now();
+            sessions.set(id, entry);
+            ensureSweepTimer();
+          },
+          onsessionclosed: removeSession,
+        });
+        entry.transport = transport;
+        transport.onclose = () => removeSession();
+        try {
+          await createServer().connect(transport);
+          await runWithRequestAbort(res, () => transport.handleRequest(req, res, req.body));
+        } finally {
+          releasePending();
+          entry.inFlight = Math.max(0, entry.inFlight - 1);
+          if (sessionKey) touch(sessionKey, entry);
+          else transport.close().catch(() => {});
+        }
+        return;
+      }
+      sendSessionError(res, !sessionId);
     } catch (error) {
-      if (typeof req.logError === "function") req.logError(error, { event: "mcp_request_error" });
-      if (!res.headersSent) res.status(500).json({ jsonrpc: "2.0", error: { code: -32603, message: "Internal server error" }, id: null });
+      sendInternalError(req, res, error);
     }
   });
-  app.all(path, ...middleware, (_req, res) => res.status(405).set("Allow", "POST").send("Method Not Allowed"));
+
+  app.get(path, ...middleware, async (req, res) => {
+    try {
+      evictExpired();
+      const sessionId = req.headers["mcp-session-id"];
+      const entry = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+      if (!entry) {
+        sendSessionError(res, !sessionId);
+        return;
+      }
+      // GET SSE 是被动通知通道，不计入 inFlight，以免长期挂起阻塞空闲 TTL / LRU 回收。
+      touch(sessionId, entry);
+      await entry.transport.handleRequest(req, res);
+    } catch (error) {
+      sendInternalError(req, res, error);
+    }
+  });
+
+  app.delete(path, ...middleware, async (req, res) => {
+    try {
+      evictExpired();
+      const sessionId = req.headers["mcp-session-id"];
+      const entry = typeof sessionId === "string" ? sessions.get(sessionId) : undefined;
+      if (!entry) {
+        sendSessionError(res, !sessionId);
+        return;
+      }
+      await entry.transport.handleRequest(req, res);
+    } catch (error) {
+      sendInternalError(req, res, error);
+    }
+  });
+
+  app.all(path, ...middleware, (_req, res) => res.status(405).set("Allow", "POST, GET, DELETE").send("Method Not Allowed"));
 }
 
 module.exports = {
   buildAllowedHosts,
+  getRequestAbortSignal,
   installRequestObservability,
   mountMcpEndpoint,
   normalizeRequestId,
