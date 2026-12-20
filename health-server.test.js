@@ -1,12 +1,15 @@
 const { test, mock } = require("node:test");
 const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
+const { ErrorCode } = require("@modelcontextprotocol/sdk/types.js");
 
-const { buildSummaryText, createApp, createHealthMcpServer, cycleContextForDate, dailySummary, formatLocalDate, mergeHealthData, normalizeSleepSession, extractBodyBatterySamples, readHealthRecords, readHealthToolResult, readProfile, storeCycleConfig, walkBodyBattery } = require("./health-server");
+const { bodyBattery, createApp, createHealthMcpServer, cycleContextForDate, dailySummary, formatLocalDate, mergeHealthData, normalizeSleepSession, extractBodyBatterySamples, parseCliArgs, readDailyToolResult, readHealthRecords, readHealthToolResult, readProfile, storeCycleConfig, trainingLoad, waitForWakeEvents, walkBodyBattery } = require("./health-server");
 
 function tmpDataDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "health-mcp-test-"));
@@ -33,18 +36,15 @@ test("current readings carry their measurement times even when a later upload ha
     hrv: [{ timestamp: `${date}T08:20:00+08:00`, value: 46 }],
   });
   mergeHealthData(dir, { date, steps: { total: 3709 } });
-  for (const data_type of ["current_status", "all"]) {
-    const result = readHealthToolResult(dir, { data_type, days: 1 });
-    const heartKey = data_type === "current_status" ? "heart_rate" : "today_heart_rate";
-    assert.equal(result[heartKey], 84);
-    assert.equal(result[`${heartKey}_at`], "2026-09-06T00:27:00.000Z");
-    assert.equal(result.spo2_at, "2026-09-06T00:10:00.000Z");
-    assert.equal(result.stress_at, "2026-09-06T00:21:00.000Z");
-    assert.equal(result.hrv_at, "2026-09-06T00:20:00.000Z");
-    assert.equal(result.temperature, null);
-    assert.equal(result.temperature_at, null);
-    assert.equal(result.last_ingest_at, FROZEN_NOW.toISOString());
-  }
+  const result = readHealthToolResult(dir, { data_type: "current_status" });
+  assert.equal(result.heart_rate, 84);
+  assert.equal(result.heart_rate_at, "2026-09-06T00:27:00.000Z");
+  assert.equal(result.spo2_at, "2026-09-06T00:10:00.000Z");
+  assert.equal(result.stress_at, "2026-09-06T00:21:00.000Z");
+  assert.equal(result.hrv_at, "2026-09-06T00:20:00.000Z");
+  assert.equal(result.temperature, null);
+  assert.equal(result.temperature_at, null);
+  assert.equal(result.last_ingest_at, FROZEN_NOW.toISOString());
 });
 
 test("window heart rate pairs its value and timestamp without presenting yesterday's reading as today's", (t) => {
@@ -62,15 +62,9 @@ test("window heart rate pairs its value and timestamp without presenting yesterd
   const status = readHealthToolResult(dir, { data_type: "current_status" });
   assert.equal(status.heart_rate, null);
   assert.equal(status.heart_rate_at, null);
-  for (const data_type of ["heart_rate", "all"]) {
-    const result = readHealthToolResult(dir, { data_type, days: 2 });
-    assert.equal(result.latest_heart_rate, 72);
-    assert.equal(result.latest_heart_rate_at, "2026-09-05T15:20:00.000Z");
-    if (data_type === "all") {
-      assert.equal(result.today_heart_rate, null);
-      assert.equal(result.today_heart_rate_at, null);
-    }
-  }
+  const result = readHealthToolResult(dir, { data_type: "heart_rate", days: 2 });
+  assert.equal(result.latest_heart_rate, 72);
+  assert.equal(result.latest_heart_rate_at, "2026-09-05T15:20:00.000Z");
 });
 
 // The read path resolves "today" from the wall clock, and these two flows use fixtures pinned to
@@ -102,7 +96,7 @@ test("the body profile rides in a day body but is stored once for the whole serv
   assert.deepEqual(readProfile(dir), profile);
   assert.equal(readDay(dir, "2026-09-06").profile, undefined, "the day file stays day data");
   assert.equal(readDay(dir, "2026-09-07").profile, undefined);
-  assert.deepEqual(readHealthToolResult(dir, { data_type: "daily_summary" }).profile, profile);
+  assert.deepEqual(readDailyToolResult(dir).profile, profile);
 });
 
 test("an unchanged profile is not rewritten on every day body", (t) => {
@@ -128,7 +122,7 @@ test("no profile uploaded means no profile in the answer", () => {
   mergeHealthData(dir, { date: "2026-09-06", steps: { total: 1000 } });
 
   assert.equal(readProfile(dir), null);
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary" }).profile, undefined);
+  assert.equal(readDailyToolResult(dir).profile, undefined);
 });
 
 test("a grown re-send overwrites the short night instead of doubling it", () => {
@@ -191,7 +185,7 @@ test("a stage the watch tagged as a nap reads as a nap, not as the day's night",
   assert.equal(record.sleep.nap_min, 60, "the nap is a stage of the day, not part of light sleep");
   assert.equal(record.sleep.duration_min, 540, "both sessions still make up the day's sleep");
 
-  const sessions = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const sessions = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   const nap = sessions.find((session) => session.start === "9/6 11:00");
   assert.equal(nap.type, "nap");
   assert.deepEqual(Object.keys(nap).sort(), ["duration_text", "end", "end_at", "start", "start_at", "total_minutes", "type"], "a nap carries no night's stage minutes");
@@ -216,7 +210,7 @@ test("a session with nothing but awake stages is still inferred as a nap", (t) =
     }],
   });
 
-  const sessions = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const sessions = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   assert.equal(sessions[0].type, "nap", "a source that reports no nap tag is inferred from its stages");
 });
 
@@ -241,7 +235,7 @@ test("morning sleep after a bathroom break continues the night even when tagged 
   mergeHealthData(dir, { date, sleep: [morningSleepSpan("02:25:00", "06:00:01", "light")], sleep_stats: [nightReport] });
   mergeHealthData(dir, { date, sleep: [morningSleepSpan("07:11:00", "09:47:01", "nap")], sleep_stats: [resumedReport] });
   const beforeRead = fs.readFileSync(path.join(dir, `${date}.json`), "utf8");
-  const [resumed, night] = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const [resumed, night] = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   assert.equal(resumed.type, "sleep", "resuming the morning's night must not be treated as an independent nap");
   assert.equal(resumed.source_type, "nap");
   assert.equal(resumed.continuation_of, night.start_at);
@@ -254,7 +248,7 @@ test("morning sleep after a bathroom break continues the night even when tagged 
   assert.equal(resumed.awake_minutes, 0, "the gap is not a measured awake stage");
   assert.deepEqual(extractBodyBatterySamples(readDay(dir, date)).sleeps.map((item) => item.nap), [false, false]);
   assert.equal(fs.existsSync(path.join(dir, "wake-events.json")), false, "the gap alone must not manufacture a wake notification");
-  const summary = readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).summaries[0];
+  const summary = readDailyToolResult(dir, { days: 1 }).summaries[0];
   assert.equal(summary.sleep.duration_min, 371);
   assert.equal(summary.sleep.nap_min, 0);
   assert.equal(summary.sleep.unclassified_min, 156);
@@ -267,7 +261,7 @@ test("morning sleep after a bathroom break continues the night even when tagged 
   const statusCurve = readHealthToolResult(dir, { data_type: "current_status", sleep_detail: "curve" });
   assert.deepEqual(statusCurve.latest_sleep, resumed);
   assert.deepEqual(statusCurve.latest_main_sleep, night);
-  const raw = readHealthToolResult(dir, { data_type: "series", time_range: "today" }).series[0];
+  const raw = readHealthToolResult(dir, { data_type: "timeseries", days: 1, resolution: "raw", metrics: ["sleep_sessions", "sleep_stats"] }).timeseries[0];
   assert.equal(raw.sleep_sessions[1].stages[0].stage, "nap");
   assert.deepEqual(raw.sleep_stats, [nightReport, resumedReport]);
   assert.equal(fs.readFileSync(path.join(dir, date + ".json"), "utf8"), beforeRead);
@@ -288,7 +282,7 @@ test("sleep continuation respects the gap, local clock and evidence of actual sl
     mergeHealthData(dir, { date: "2026-09-06", sleep: [
       morningSleepSpan(start, end, stage), morningSleepSpan("02:25:00", previousEnd, "light"),
     ] });
-    const [resumed, night] = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+    const [resumed, night] = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
     assert.equal(resumed.type, expectedType, label);
     assert.equal(resumed.continuation_of, continued ? night.start_at : undefined, label);
     assert.equal(extractBodyBatterySamples(readDay(dir, "2026-09-06")).sleeps[1].nap, expectedType === "nap", label);
@@ -300,7 +294,7 @@ test("sleep continuation needs an adjacent night and follows corrections and con
   const dir = tmpDataDir();
   t.after(() => fs.rmSync(dir, { recursive: true }));
   const date = "2026-09-06";
-  const query = () => readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const query = () => readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   const night = morningSleepSpan("02:25:00", "06:00:00", "light");
   const first = morningSleepSpan("07:11:00", "08:00:00", "nap");
   const second = morningSleepSpan("08:45:00", "09:47:00", "nap");
@@ -336,7 +330,7 @@ test("body battery counts morning continuation as sleep and leaves the interveni
     stress: Array.from({ length: 45 }, (_, index) => ({ timestamp: timestamp(index * 10), value: 25 })),
     resting_heart_rate: [{ timestamp: timestamp(0), value: 50 }],
   });
-  const battery = readHealthToolResult(dir, { data_type: "body_battery", time_range: "today" }).body_battery;
+  const battery = readDailyToolResult(dir, { days: 1, include: ["body_battery"] }).body_battery;
   assert.equal(battery.contributions.sleep_recovery.minutes, 371);
   assert.equal(battery.contributions.rest_recovery.minutes, 71);
   assert.deepEqual(battery.events.filter((event) => event.type === "sleep").map(({ start, end }) => [start, end]), [
@@ -362,7 +356,7 @@ test("a night reports the time it spent awake, which only its own stages know", 
     }],
   });
 
-  const [night] = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const [night] = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   assert.equal(night.awake_minutes, 20);
   assert.equal(night.deep_sleep_minutes, 180);
   assert.equal(night.light_sleep_minutes, 300);
@@ -382,7 +376,7 @@ test("a night the day holds whole reads its minutes off its own block", (t) => {
   });
   assert.equal(readDay(dir, "2026-09-06").sleep_sessions, undefined, "the block path stores no sessions of its own");
 
-  const [night] = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const [night] = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   assert.equal(night.type, "sleep");
   assert.equal(night.total_minutes, 480);
   assert.equal(night.awake_minutes, 25, "with no separate sessions the day's fields are this night's");
@@ -407,7 +401,7 @@ test("a stage-less session beside an independent one reports no minutes of its o
   });
   assert.equal(readDay(dir, "2026-09-06").sleep.light_min, 60, "the day's light minutes belong to the afternoon session");
 
-  const night = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list.find((session) => session.start === "9/6 00:00");
+  const night = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list.find((session) => session.start === "9/6 00:00");
   assert.equal(night.total_minutes, 480, "the span is still the session's own");
   assert.equal(night.light_sleep_minutes, null, "the day's 60 minutes are not this night's");
   assert.equal(night.deep_sleep_minutes, null);
@@ -433,7 +427,7 @@ test("a nap's minutes do not stand in for a stage-less night's", (t) => {
   const record = readDay(dir, "2026-09-06");
   assert.equal(record.sleep.awake_min, 10, "the day's awake minutes are the nap's, the night's being unsaid");
 
-  const sessions = readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_list;
+  const sessions = readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_list;
   assert.equal(sessions.find((session) => session.start === "9/6 11:00").type, "nap");
   assert.equal(sessions.find((session) => session.start === "9/6 00:00").awake_minutes, null, "the day's total is not the night's");
 });
@@ -441,14 +435,14 @@ test("a nap's minutes do not stand in for a stage-less night's", (t) => {
 test("a read carries the time of the last upload the server saw", (t) => {
   freezeClock(t);
   const dir = tmpDataDir();
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary" }).last_ingest_at, null, "a server that has heard nothing says so");
+  assert.equal(readDailyToolResult(dir).last_ingest_at, null, "a server that has heard nothing says so");
 
   mergeHealthData(dir, { date: "2026-09-06", steps: { total: 1000 } });
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).last_ingest_at, FROZEN_NOW.toISOString());
+  assert.equal(readDailyToolResult(dir, { days: 1 }).last_ingest_at, FROZEN_NOW.toISOString());
 
   // 白天断联：最后一次上传停在那一刻，read 的答案也就停在哪一刻。
   mock.timers.setTime(FROZEN_NOW.getTime() + 4 * 3600 * 1000);
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).last_ingest_at, FROZEN_NOW.toISOString());
+  assert.equal(readDailyToolResult(dir, { days: 1 }).last_ingest_at, FROZEN_NOW.toISOString());
 });
 
 test("an upload that only touches a list, the coverage or the profile still stamps the time", (t) => {
@@ -464,7 +458,7 @@ test("an upload that only touches a list, the coverage or the profile still stam
     const dir = tmpDataDir();
     mergeHealthData(dir, { date: "2026-09-06", [key]: value });
     assert.equal(readDay(dir, "2026-09-06").ingestedAt, FROZEN_NOW.toISOString(), `${key}: the write path leaves the stamp`);
-    assert.equal(readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).last_ingest_at, FROZEN_NOW.toISOString(), key);
+    assert.equal(readDailyToolResult(dir, { days: 1 }).last_ingest_at, FROZEN_NOW.toISOString(), key);
   }
 });
 
@@ -473,12 +467,12 @@ test("the last upload time follows the newest upload in the window", (t) => {
   const dir = tmpDataDir();
   mergeHealthData(dir, { date: "2026-09-05", steps: { total: 1000 } });
   mergeHealthData(dir, { date: "2026-09-06", steps: { total: 2000 } });
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary", days: 3 }).last_ingest_at, FROZEN_NOW.toISOString());
+  assert.equal(readDailyToolResult(dir, { days: 3 }).last_ingest_at, FROZEN_NOW.toISOString());
 
   const later = new Date(FROZEN_NOW.getTime() + 3600 * 1000).toISOString();
   mock.timers.setTime(FROZEN_NOW.getTime() + 3600 * 1000);
   mergeHealthData(dir, { date: "2026-09-06", steps: { total: 3000 } });
-  assert.equal(readHealthToolResult(dir, { data_type: "daily_summary", days: 3 }).last_ingest_at, later, "the newest upload wins");
+  assert.equal(readDailyToolResult(dir, { days: 3 }).last_ingest_at, later, "the newest upload wins");
 });
 
 test("a night that lands on another day's file stamps that file too", (t) => {
@@ -495,9 +489,14 @@ test("every read type carries the last-upload time", (t) => {
   const dir = tmpDataDir();
   mergeHealthData(dir, { date: "2026-09-06", steps: { total: 1000 } });
 
-  for (const data_type of ["current_status", "steps", "heart_rate", "sleep", "workouts", "daily_summary", "series", "intraday", "body_battery", "training_load", "all"]) {
-    assert.equal(readHealthToolResult(dir, { data_type }).last_ingest_at, FROZEN_NOW.toISOString(), data_type);
+  for (const data_type of ["current_status", "heart_rate", "sleep", "timeseries", "training_load"]) {
+    const result = readHealthToolResult(dir, { data_type });
+    assert.equal(result.last_ingest_at, FROZEN_NOW.toISOString(), data_type);
+    assert.equal(Object.hasOwn(result, "time_range"), false, data_type);
   }
+  const daily = readDailyToolResult(dir, { include: ["summary", "workouts", "body_battery"] });
+  assert.equal(daily.last_ingest_at, FROZEN_NOW.toISOString(), "daily");
+  assert.equal(Object.hasOwn(daily, "time_range"), false, "daily");
 });
 
 test("the daily summary's sleep keeps when the night landed and its span", (t) => {
@@ -505,12 +504,12 @@ test("the daily summary's sleep keeps when the night landed and its span", (t) =
   const dir = tmpDataDir();
   mergeHealthData(dir, { date: "2026-09-02", sleep: [night(7, 8)] });
 
-  const day = readHealthToolResult(dir, { data_type: "daily_summary", days: 10 }).summaries.find((summary) => summary.date === "2026-09-02");
+  const day = readDailyToolResult(dir, { days: 10 }).summaries.find((summary) => summary.date === "2026-09-02");
   assert.equal(day.sleep.updated_at, FROZEN_NOW.toISOString(), "the night's data says when it arrived");
   assert.equal(day.sleep.start, "2026-09-01T15:00:00.000Z");
   assert.equal(day.sleep.end, "2026-09-01T23:00:00.000Z");
 
-  const empty = readHealthToolResult(tmpDataDir(), { data_type: "daily_summary", time_range: "today" }).summaries;
+  const empty = readDailyToolResult(tmpDataDir(), { days: 1 }).summaries;
   assert.deepEqual(empty, [], "a day with no file has no summary at all");
 });
 
@@ -527,7 +526,6 @@ test("sleep scores come only from the watch report across uploads and historical
   assert.equal(Object.hasOwn(record.sleep, "score"), false);
   assert.equal(Object.hasOwn(record.sleep_sessions[0], "score"), false);
   assert.equal(dailySummary(record).sleep_score, 88);
-  assert.match(buildSummaryText([record]), /评分88/);
 
   const wholeNight = { duration_min: 480, start: night(7, 8).session_start_time, end: night(7, 8).session_end_time, score: 95 };
   for (const body of [{ sleep: wholeNight }, { type: "sleep", data: wholeNight }]) {
@@ -536,7 +534,6 @@ test("sleep scores come only from the watch report across uploads and historical
     const legacy = readDay(legacyDir, date);
     assert.equal(Object.hasOwn(legacy.sleep, "score"), false);
     assert.equal(dailySummary(legacy).sleep_score, null);
-    assert.doesNotMatch(buildSummaryText([legacy]), /评分/);
   }
 
   // 已有文件仍带旧评分时，各读取路径也只暴露报告评分，磁盘不被读取操作改写。
@@ -544,17 +541,16 @@ test("sleep scores come only from the watch report across uploads and historical
   record.sleep_sessions[0].score = 95;
   fs.writeFileSync(path.join(dir, `${date}.json`), JSON.stringify(record));
   assert.equal(Object.hasOwn(dailySummary(record).sleep, "score"), false);
-  assert.match(buildSummaryText([record]), /评分88/);
   for (const type of ["all", "sleep"]) {
     const [raw] = readHealthRecords(dir, 10, type);
     assert.equal(Object.hasOwn(raw.sleep, "score"), false);
     assert.equal(Object.hasOwn(raw.sleep_sessions[0], "score"), false);
   }
-  const [summary] = readHealthToolResult(dir, { data_type: "daily_summary", days: 10 }).summaries;
+  const [summary] = readDailyToolResult(dir, { days: 10 }).summaries;
   assert.equal(Object.hasOwn(summary.sleep, "score"), false);
   assert.equal(summary.sleep_score, 88);
   assert.equal(summary.sleep_stats.sleep_score, 88);
-  const [series] = readHealthToolResult(dir, { data_type: "series", days: 10 }).series;
+  const [series] = readHealthToolResult(dir, { data_type: "timeseries", days: 10, resolution: "raw", metrics: ["sleep_sessions"] }).timeseries;
   assert.equal(Object.hasOwn(series.sleep_sessions[0], "score"), false);
   assert.deepEqual(readDay(dir, date), record);
   for (const body of [
@@ -663,14 +659,11 @@ test("sleep summaries select the night report while keeping the later nap in det
   });
   const record = readDay(dir, date);
   assert.deepEqual(dailySummary(record).sleep_stats, nightReport);
-  assert.match(buildSummaryText([record]), /评分75/);
-  for (const data_type of ["current_status", "all"]) {
-    const result = readHealthToolResult(dir, { data_type, time_range: "today" });
-    assert.equal(result.sleep_score, 75, data_type);
-    if (data_type === "current_status") assert.deepEqual(result.sleep_stats, nightReport);
-  }
-  assert.deepEqual(readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).summaries[0].sleep_stats, nightReport);
-  assert.deepEqual(readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_stats_list, [napReport, nightReport]);
+  const status = readHealthToolResult(dir, { data_type: "current_status" });
+  assert.equal(status.sleep_score, 75);
+  assert.deepEqual(status.sleep_stats, nightReport);
+  assert.deepEqual(readDailyToolResult(dir, { days: 1 }).summaries[0].sleep_stats, nightReport);
+  assert.deepEqual(readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_stats_list, [napReport, nightReport]);
 
   // 老客户端只有报告 timestamp 也能对应会话；清醒阶段构成的小睡沿用同一判据。
   const legacyRecord = structuredClone(record);
@@ -717,8 +710,8 @@ test("historical sleep report reads collapse versions and omit physiological pla
   fs.writeFileSync(file, raw);
   assert.deepEqual(readHealthRecords(dir, 1, "all")[0].sleep_stats, [corrected, cleanNap]);
   assert.deepEqual(readHealthRecords(dir, 1, "sleep_stats")[0].sleep_stats, [corrected, cleanNap]);
-  assert.deepEqual(readHealthToolResult(dir, { data_type: "series", time_range: "today" }).series[0].sleep_stats, [corrected, cleanNap]);
-  assert.deepEqual(readHealthToolResult(dir, { data_type: "sleep", time_range: "today" }).recent_sleep_stats_list, [cleanNap, corrected]);
+  assert.deepEqual(readHealthToolResult(dir, { data_type: "timeseries", days: 1, resolution: "raw", metrics: ["sleep_stats"] }).timeseries[0].sleep_stats, [corrected, cleanNap]);
+  assert.deepEqual(readHealthToolResult(dir, { data_type: "sleep", days: 1 }).recent_sleep_stats_list, [cleanNap, corrected]);
   assert.equal(readHealthToolResult(dir, { data_type: "current_status" }).sleep_score, 84);
   assert.equal(fs.readFileSync(file, "utf8"), raw, "normalizing a read never modifies the source file");
   mergeHealthData(dir, { date, sleep_stats: [nap] });
@@ -861,48 +854,495 @@ test("a call with no since waits for what arrives next, and next_since carries t
   await server.close();
 });
 
-test("MCP exposes the public health read contract and custom day ranges", async (t) => {
+test("health_wait_for_wake enforces max_wait_seconds and validates wake-notify.json defaults", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { client, server } = await connectHealthMcp(dir);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  // Huge timeout_seconds must fail fast rather than hanging for 86400s
+  const huge = await Promise.race([
+    client.callTool({ name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 86400 } }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout_seconds=86400 hung instead of failing fast")), 200)),
+  ]);
+  assert.equal(huge.isError, true);
+  assert.match(huge.content[0].text, /300/);
+
+  // Legacy wake-notify.json without max_wait_seconds falls back cleanly to 300
+  const origReadFileSync = fs.readFileSync;
+  const wakeParamsPath = path.join(__dirname, "wake-notify.json");
+  let mockParams = { min_awake_minutes: 5, default_wait_seconds: 50, poll_interval_seconds: 1 };
+  t.mock.method(fs, "readFileSync", (filePath, ...rest) => (
+    filePath === wakeParamsPath ? JSON.stringify(mockParams) : origReadFileSync.call(fs, filePath, ...rest)
+  ));
+
+  assert.deepEqual(await callWaitForWake(client, { since: 0, timeout_seconds: 0 }), { timed_out: true, since: 0, next_since: 0, events: [] });
+  const overFallback = await Promise.race([
+    client.callTool({ name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 301 } }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("timeout_seconds=301 hung under fallback limit")), 200)),
+  ]);
+  assert.equal(overFallback.isError, true);
+  assert.match(overFallback.content[0].text, /300/);
+
+  // Invalid config values fail explicitly instead of spin-looping
+  mockParams = { min_awake_minutes: 5, default_wait_seconds: 50, max_wait_seconds: 0, poll_interval_seconds: 1 };
+  const badMax = await client.callTool({ name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 0 } });
+  assert.equal(badMax.isError, true);
+  assert.match(badMax.content[0].text, /max_wait_seconds/);
+
+  mockParams = { min_awake_minutes: 5, default_wait_seconds: 50, max_wait_seconds: 60, poll_interval_seconds: 0 };
+  const badPoll = await client.callTool({ name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 1 } });
+  assert.equal(badPoll.isError, true);
+  assert.match(badPoll.content[0].text, /poll_interval_seconds/);
+});
+
+test("waitForWakeEvents stops immediately on AbortSignal without polling again", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wakeEventsFile = path.join(dir, "wake-events.json");
+  const origReadFileSync = fs.readFileSync;
+  let wakeReads = 0;
+  t.mock.method(fs, "readFileSync", (filePath, ...rest) => {
+    if (filePath === wakeEventsFile) wakeReads += 1;
+    return origReadFileSync.call(fs, filePath, ...rest);
+  });
+
+  // Already-aborted signal returns immediately without reading wake-events.json
+  const preAborted = new AbortController();
+  preAborted.abort();
+  const immediate = await waitForWakeEvents(dir, { since: 0, timeoutSeconds: 60, pollIntervalSeconds: 0.02, signal: preAborted.signal });
+  assert.deepEqual(immediate, { timed_out: false, aborted: true, since: 0, next_since: 0, events: [] });
+  assert.equal(wakeReads, 0);
+
+  // Mid-wait abort terminates promptly and stops subsequent polling
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  setTimeout(() => controller.abort(), 50);
+  const res = await waitForWakeEvents(dir, { since: 0, timeoutSeconds: 60, pollIntervalSeconds: 0.02, signal: controller.signal });
+  const elapsedMs = Date.now() - startedAt;
+  assert.deepEqual(res, { timed_out: false, aborted: true, since: 0, next_since: 0, events: [] });
+  assert.ok(elapsedMs < 250, `expected abort within 250ms, took ${elapsedMs}ms`);
+  const readsAtReturn = wakeReads;
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(wakeReads, readsAtReturn, "must not poll wake-events.json after abort");
+});
+
+test("health_wait_for_wake stops polling on MCP cancellation and HTTP client disconnect", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const wakeParamsPath = path.join(__dirname, "wake-notify.json");
+  const wakeEventsFile = path.join(dir, "wake-events.json");
+  const origReadFileSync = fs.readFileSync;
+  let wakeReads = 0;
+  t.mock.method(fs, "readFileSync", (filePath, ...rest) => {
+    if (filePath === wakeParamsPath) {
+      return JSON.stringify({ min_awake_minutes: 5, default_wait_seconds: 50, max_wait_seconds: 300, poll_interval_seconds: 0.02 });
+    }
+    if (filePath === wakeEventsFile) wakeReads += 1;
+    return origReadFileSync.call(fs, filePath, ...rest);
+  });
+
+  // 1) MCP protocol notifications/cancelled via client signal
+  const { client, server } = await connectHealthMcp(dir);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  const mcpAbort = new AbortController();
+  const mcpPending = client.callTool(
+    { name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 10 } },
+    undefined,
+    { signal: mcpAbort.signal },
+  ).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  mcpAbort.abort(new Error("mcp cancel"));
+  await mcpPending;
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const readsAfterMcpCancel = wakeReads;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(wakeReads - readsAfterMcpCancel, 0, "must stop polling after MCP cancellation");
+
+  // 2) Express POST /mcp HTTP client disconnect
+  const app = createApp({ dataDir: dir, ingestToken: "1234567890abcdef", readToken: "" });
+  const httpServer = http.createServer(app);
+  await new Promise((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    httpServer.closeAllConnections?.();
+    return new Promise((resolve) => httpServer.close(resolve));
+  });
+  const baseUrl = `http://127.0.0.1:${httpServer.address().port}/mcp`;
+  const initRes = await fetch(baseUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "wake-http-test", version: "1" } },
+    }),
+  });
+  assert.equal(initRes.status, 200);
+  const sessionId = initRes.headers.get("mcp-session-id");
+
+  const httpAbort = new AbortController();
+  const httpPending = fetch(baseUrl, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      "mcp-session-id": sessionId,
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "health_wait_for_wake", arguments: { since: 0, timeout_seconds: 10 } },
+    }),
+    signal: httpAbort.signal,
+  }).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  httpAbort.abort(new Error("http disconnect"));
+  await httpPending;
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const readsAfterHttpDisconnect = wakeReads;
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(wakeReads - readsAfterHttpDisconnect, 0, "must stop polling after HTTP disconnect");
+});
+
+test("MCP exposes the split read tools, annotations and instructions without legacy health_read", async (t) => {
   freezeClock(t);
   const dir = tmpDataDir();
   for (const [date, total] of [["2026-09-02", 2000], ["2026-09-03", 3000], ["2026-09-04", 4000], ["2026-09-05", 5000], ["2026-09-06", 6000]]) {
     mergeHealthData(dir, { date, type: "steps", data: { total } });
   }
-  mergeHealthData(dir, { date: "2026-09-06", heart_rate: [
-    { timestamp: "2026-09-06T00:10:00Z", bpm: 60, resting_bpm: 58 },
-    { timestamp: "2026-09-06T00:50:00Z", bpm: 80 },
-  ], sleep: [{
-    session_start_time: "2026-09-05T15:30:00Z", session_end_time: "2026-09-05T23:30:00Z",
-    duration_seconds: 28800, stages: [],
-  }] });
+  mergeHealthData(dir, {
+    date: "2026-09-06",
+    heart_rate: [
+      { timestamp: "2026-09-05T18:00:00Z", bpm: 56 },
+      { timestamp: "2026-09-06T00:10:00Z", bpm: 60, resting_bpm: 58 },
+      { timestamp: "2026-09-06T00:50:00Z", bpm: 80 },
+    ],
+    sleep: [{
+      session_start_time: "2026-09-05T15:30:00Z",
+      session_end_time: "2026-09-05T23:30:00Z",
+      duration_seconds: 28800,
+      stages: [],
+    }],
+    workouts: [{
+      timestamp: "2026-09-06T00:10:00Z",
+      end_time: "2026-09-06T00:40:00Z",
+      duration_seconds: 1800,
+      activity: "running",
+      avg_heart_rate: 145,
+      workout_load: 42,
+    }],
+  });
   const server = createHealthMcpServer(dir);
   const client = new Client({ name: "public-health-test", version: "1" }, { capabilities: {} });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   await client.connect(clientTransport);
-  const tools = await client.listTools();
-  assert.deepEqual(tools.tools.map((tool) => tool.name), ["health_read", "health_wait_for_wake"]);
-  const readTool = tools.tools[0];
-  assert.deepEqual(Object.keys(readTool.inputSchema.properties), [
-    "data_type", "time_range", "days", "heart_rate_detail", "sleep_detail",
-    "metrics", "from", "to", "resolution", "bucket_minutes",
-    "training_load_detail", "method", "activity",
+
+  // 反幻觉契约提升至 server instructions，不再重复塞进每个工具描述。
+  const instructions = client.getInstructions();
+  assert.ok(typeof instructions === "string" && instructions.length > 0);
+  assert.match(instructions, /deep_part/);
+  assert.match(instructions, /day_to_baseline/);
+  assert.match(instructions, /main_sleep_min/);
+  assert.match(instructions, /sampled_vitals/);
+  assert.match(instructions, /body_battery\.estimated/);
+
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map((tool) => tool.name), [
+    "health_get_status",
+    "health_get_daily",
+    "health_get_heart_rate",
+    "health_get_sleep",
+    "health_get_timeseries",
+    "health_get_training_load",
+    "health_wait_for_wake",
   ]);
-  assert.match(readTool.description, /deep_part/);
-  assert.match(readTool.description, /day_to_baseline/);
-  assert.match(readTool.description, /main_sleep_min/);
-  assert.match(readTool.description, /intraday/);
-  for (const [name, schema] of Object.entries(readTool.inputSchema.properties)) {
-    assert.ok(typeof schema.description === "string" && schema.description.length > 0, `missing description on ${name}`);
+  const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+
+  const expectedReadAnnotations = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+  const expectedProps = {
+    health_get_status: ["sleep_detail"],
+    health_get_daily: ["days", "include"],
+    health_get_heart_rate: ["days", "detail"],
+    health_get_sleep: ["days", "detail"],
+    health_get_timeseries: ["from", "to", "days", "metrics", "resolution", "bucket_minutes"],
+    health_get_training_load: ["days", "detail", "method", "activity"],
+    health_wait_for_wake: ["since", "timeout_seconds"],
+  };
+
+  for (const tool of tools) {
+    assert.ok(typeof tool.title === "string" && tool.title.length > 0, `missing title on ${tool.name}`);
+    assert.ok(typeof tool.description === "string" && tool.description.length > 0, `missing description on ${tool.name}`);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties), expectedProps[tool.name], `unexpected schema keys on ${tool.name}`);
+    for (const [param, schema] of Object.entries(tool.inputSchema.properties)) {
+      assert.ok(typeof schema.description === "string" && schema.description.length > 0, `missing description on ${tool.name}.${param}`);
+    }
+    if (tool.name === "health_wait_for_wake") {
+      assert.deepEqual(tool.annotations, {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      });
+    } else {
+      assert.deepEqual(tool.annotations, expectedReadAnnotations, `unexpected annotations on ${tool.name}`);
+    }
   }
-  assert.equal(readTool.inputSchema.properties.metrics.minItems, 1);
-  const stepsRaw = (await client.callTool({ name: "health_read", arguments: { data_type: "steps", days: 5 } })).content[0].text;
-  assert.equal(stepsRaw.includes("\n  "), false, "MCP responses use compact JSON");
-  const steps = JSON.parse(stepsRaw);
-  assert.equal(steps.summaries.length, 5);
-  const hourly = JSON.parse((await client.callTool({ name: "health_read", arguments: { data_type: "heart_rate", heart_rate_detail: "hourly", time_range: "today" } })).content[0].text);
-  assert.equal(hourly.hourly_summaries.length, 1);
-  const summary = JSON.parse((await client.callTool({ name: "health_read", arguments: { data_type: "daily_summary", time_range: "today" } })).content[0].text);
-  assert.equal(summary.summaries[0].sleep.duration_min, 480);
+  assert.equal(byName.health_get_daily.inputSchema.properties.include.minItems, 1);
+  assert.equal(byName.health_get_timeseries.inputSchema.properties.metrics.minItems, 1);
+
+  // 1. health_get_status
+  const statusDefault = JSON.parse((await client.callTool({ name: "health_get_status", arguments: {} })).content[0].text);
+  assert.equal(statusDefault.data_type, "current_status");
+  assert.equal(statusDefault.today_steps, 6000);
+  assert.equal(statusDefault.latest_sleep.sampled_vitals.hr_curve, undefined);
+  const statusCurve = JSON.parse((await client.callTool({ name: "health_get_status", arguments: { sleep_detail: "curve" } })).content[0].text);
+  assert.ok(Array.isArray(statusCurve.latest_sleep.sampled_vitals.hr_curve));
+
+  // 2. health_get_daily
+  const dailyDefaultRaw = (await client.callTool({ name: "health_get_daily", arguments: { days: 5 } })).content[0].text;
+  assert.equal(dailyDefaultRaw.includes("\n  "), false, "MCP responses use compact JSON");
+  const dailyDefault = JSON.parse(dailyDefaultRaw);
+  assert.equal(dailyDefault.data_type, "daily");
+  assert.deepEqual(dailyDefault.include, ["summary"]);
+  assert.equal(dailyDefault.summaries.length, 5);
+  assert.equal(dailyDefault.summaries.at(-1).sleep.duration_min, 480);
+  assert.equal(dailyDefault.recent_workout_list, undefined);
+  assert.equal(dailyDefault.body_battery, undefined);
+
+  const dailyAll = JSON.parse((await client.callTool({
+    name: "health_get_daily",
+    arguments: { days: 1, include: ["summary", "workouts", "body_battery"] },
+  })).content[0].text);
+  assert.deepEqual(dailyAll.include, ["summary", "workouts", "body_battery"]);
+  assert.equal(dailyAll.summaries.length, 1);
+  assert.equal(dailyAll.recent_workout_list.length, 1);
+  assert.ok(dailyAll.body_battery && typeof dailyAll.body_battery === "object");
+
+  const dailyWorkoutsOnly = JSON.parse((await client.callTool({
+    name: "health_get_daily",
+    arguments: { days: 1, include: ["workouts"] },
+  })).content[0].text);
+  assert.equal(dailyWorkoutsOnly.summaries, undefined);
+  assert.equal(dailyWorkoutsOnly.recent_workout_list.length, 1);
+
+  // 3. health_get_heart_rate
+  const hrHourly = JSON.parse((await client.callTool({
+    name: "health_get_heart_rate",
+    arguments: { days: 1, detail: "hourly" },
+  })).content[0].text);
+  assert.equal(hrHourly.data_type, "heart_rate");
+  assert.equal(Object.hasOwn(hrHourly, "time_range"), false);
+  assert.equal(hrHourly.detail, "hourly");
+  assert.equal(hrHourly.hourly_summaries.length, 2);
+
+  // 4. health_get_sleep
+  const sleepSummary = JSON.parse((await client.callTool({
+    name: "health_get_sleep",
+    arguments: { days: 1, detail: "summary" },
+  })).content[0].text);
+  assert.equal(sleepSummary.data_type, "sleep");
+  assert.equal(Object.hasOwn(sleepSummary, "time_range"), false);
+  assert.equal(sleepSummary.recent_sleep_list.length, 1);
+  assert.equal(sleepSummary.recent_sleep_list[0].sampled_vitals.hr_curve, undefined);
+  const sleepCurve = JSON.parse((await client.callTool({
+    name: "health_get_sleep",
+    arguments: { days: 1 },
+  })).content[0].text);
+  assert.ok(Array.isArray(sleepCurve.recent_sleep_list[0].sampled_vitals.hr_curve));
+
+  // 5. health_get_timeseries + Zod schema-level mutual exclusion check
+  const tsAuto = JSON.parse((await client.callTool({
+    name: "health_get_timeseries",
+    arguments: { from: "2026-09-06 08:00", to: "2026-09-06 09:00", metrics: ["heart_rate"] },
+  })).content[0].text);
+  assert.equal(tsAuto.data_type, "timeseries");
+  assert.equal(Object.hasOwn(tsAuto, "time_range"), false);
+  assert.equal(Object.hasOwn(tsAuto, "intraday"), false);
+  assert.ok(Array.isArray(tsAuto.timeseries));
+  assert.equal(tsAuto.resolution, "auto");
+  assert.equal(tsAuto.step_min, 1);
+  const tsRaw = JSON.parse((await client.callTool({
+    name: "health_get_timeseries",
+    arguments: { from: "2026-09-06 08:00", to: "2026-09-06 09:00", metrics: ["heart_rate"], resolution: "raw" },
+  })).content[0].text);
+  assert.equal(tsRaw.data_type, "timeseries");
+  assert.equal(Object.hasOwn(tsRaw, "intraday"), false);
+  assert.ok(Array.isArray(tsRaw.timeseries));
+  assert.equal(tsRaw.resolution, "raw");
+  assert.equal(tsRaw.step_min, null);
+  const tsConflict = await client.callTool({
+    name: "health_get_timeseries",
+    arguments: { days: 1, resolution: "raw", bucket_minutes: 15 },
+  });
+  assert.equal(tsConflict.isError, true);
+  assert.match(tsConflict.content[0].text, /Input validation error.*bucket_minutes cannot be used when resolution is raw/s);
+
+  // 6. health_get_training_load
+  const tlWorkouts = JSON.parse((await client.callTool({
+    name: "health_get_training_load",
+    arguments: { days: 1, detail: "workouts", method: "device_load", activity: "running" },
+  })).content[0].text);
+  assert.equal(tlWorkouts.data_type, "training_load");
+  assert.equal(Object.hasOwn(tlWorkouts, "time_range"), false);
+  assert.equal(tlWorkouts.training_load.method, "device_load");
+  assert.equal(tlWorkouts.training_load.activity, "running");
+  assert.equal(tlWorkouts.training_load.workouts.length, 1);
+
+  await client.close();
+  await server.close();
+});
+
+test("MCP registers health resources, day template and workflow prompts", async (t) => {
+  freezeClock(t, "2026-09-06T09:00:00+08:00");
+  const dir = tmpDataDir();
+  storeCycleConfig(dir, { enabled: true, last_start: "2026-09-04", cycle_length_days: 28, cycle_period_days: 5, last_confirmed: "2026-09-06" });
+  mergeHealthData(dir, {
+    date: "2026-09-05",
+    type: "steps",
+    data: { total: 4200 },
+  });
+  mergeHealthData(dir, {
+    date: "2026-09-06",
+    type: "steps",
+    data: { total: 6800 },
+    workouts: [{
+      timestamp: "2026-09-06T07:00:00+08:00",
+      end_time: "2026-09-06T07:35:00+08:00",
+      activity: "running",
+      duration_seconds: 2100,
+      avg_heart_rate: 152,
+      workout_load: 64,
+    }],
+  });
+  mergeHealthData(dir, {
+    date: "2026-09-06",
+    type: "heart_rate",
+    data: { resting: 54, samples: [{ ts: "2026-09-06T08:50:00+08:00", bpm: 66 }] },
+  });
+
+  const server = createHealthMcpServer(dir);
+  const client = new Client({ name: "resources-prompts-test", version: "1" }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  // 1. Static resources + ResourceTemplate listing
+  const { resources } = await client.listResources();
+  assert.deepEqual(resources.map((item) => item.uri), [
+    "health://profile",
+    "health://status/latest",
+    "health://semantics",
+    "health://day/2026-09-06",
+    "health://day/2026-09-05",
+  ]);
+  const { resourceTemplates } = await client.listResourceTemplates();
+  assert.equal(resourceTemplates.length, 1);
+  assert.equal(resourceTemplates[0].uriTemplate, "health://day/{date}");
+  assert.equal(resourceTemplates[0].mimeType, "application/json");
+
+  // 2. health://profile (absent -> null, present -> profile object)
+  const emptyProfileRes = await client.readResource({ uri: "health://profile" });
+  assert.equal(emptyProfileRes.contents[0].mimeType, "application/json");
+  assert.equal(JSON.parse(emptyProfileRes.contents[0].text), null);
+  mergeHealthData(dir, { date: "2026-09-06", profile: { height_cm: 175, weight_kg: 68, gender: "male" } });
+  const profileRes = await client.readResource({ uri: "health://profile" });
+  assert.deepEqual(JSON.parse(profileRes.contents[0].text), { height_cm: 175, weight_kg: 68, gender: "male" });
+
+  // 3. health://status/latest matches health_get_status
+  const statusRes = await client.readResource({ uri: "health://status/latest" });
+  assert.equal(statusRes.contents[0].mimeType, "application/json");
+  const statusData = JSON.parse(statusRes.contents[0].text);
+  const statusTool = JSON.parse((await client.callTool({ name: "health_get_status", arguments: {} })).content[0].text);
+  assert.deepEqual(statusData, statusTool);
+
+  // 4. health://semantics returns markdown with anti-hallucination rules
+  const semanticsRes = await client.readResource({ uri: "health://semantics" });
+  assert.equal(semanticsRes.contents[0].mimeType, "text/markdown");
+  assert.match(semanticsRes.contents[0].text, /deep_part/);
+  assert.match(semanticsRes.contents[0].text, /day_to_baseline/);
+  assert.match(semanticsRes.contents[0].text, /main_sleep_min/);
+  assert.match(semanticsRes.contents[0].text, /sampled_vitals/);
+  assert.match(semanticsRes.contents[0].text, /body_battery\.estimated/);
+
+  // 5. health://day/{date} structured summary + completion + validation
+  const dayRes = await client.readResource({ uri: "health://day/2026-09-06" });
+  assert.equal(dayRes.contents[0].mimeType, "application/json");
+  const dayData = JSON.parse(dayRes.contents[0].text);
+  assert.equal(dayData.date, "2026-09-06");
+  assert.equal(dayData.summary.steps, 6800);
+  assert.equal(dayData.summary.resting_hr, 54);
+  assert.equal(dayData.workouts.length, 1);
+  assert.equal(dayData.workouts[0].type, "running");
+  assert.deepEqual(dayData.cycle, { period_day: 3, confirmed: true });
+
+  const completion = await client.complete({
+    ref: { type: "ref/resource", uri: "health://day/{date}" },
+    argument: { name: "date", value: "2026-09-" },
+  });
+  assert.deepEqual(completion.completion.values, ["2026-09-06", "2026-09-05"]);
+
+  await assert.rejects(client.readResource({ uri: "health://day/2026-09-01" }), /No health data for 2026-09-01/);
+  await assert.rejects(client.readResource({ uri: "health://day/2026-02-30" }), /date must be YYYY-MM-DD/);
+
+  // 6. Prompts: list + get with and without optional arguments
+  const { prompts } = await client.listPrompts();
+  assert.deepEqual(prompts.map((item) => item.name), [
+    "morning_briefing",
+    "weekly_training_report",
+    "sleep_deep_dive",
+  ]);
+  const promptByName = Object.fromEntries(prompts.map((item) => [item.name, item]));
+  assert.equal(promptByName.morning_briefing.arguments, undefined);
+  assert.deepEqual(promptByName.weekly_training_report.arguments.map((a) => ({ name: a.name, required: a.required })), [
+    { name: "activity", required: false },
+  ]);
+  assert.deepEqual(promptByName.sleep_deep_dive.arguments.map((a) => ({ name: a.name, required: a.required })), [
+    { name: "date", required: false },
+  ]);
+
+  const morning = await client.getPrompt({ name: "morning_briefing" });
+  const morningText = morning.messages[0].content.text;
+  assert.match(morningText, /health_get_status/);
+  assert.match(morningText, /health_get_sleep\(days: 3\)/);
+  assert.match(morningText, /health_get_daily\(days: 3\)/);
+
+  const weeklyAll = await client.getPrompt({ name: "weekly_training_report", arguments: {} });
+  assert.match(weeklyAll.messages[0].content.text, /health_get_training_load\(days: 28, detail: "workouts"\)/);
+  assert.match(weeklyAll.messages[0].content.text, /health_get_daily\(days: 7\)/);
+
+  const weeklyRun = await client.getPrompt({ name: "weekly_training_report", arguments: { activity: "running" } });
+  assert.match(weeklyRun.messages[0].content.text, /activity: "running"/);
+
+  const weeklyQuoted = await client.getPrompt({ name: "weekly_training_report", arguments: { activity: 'trail "run"' } });
+  assert.ok(weeklyQuoted.messages[0].content.text.includes('activity: "trail \\"run\\""'));
+
+  const sleepLatest = await client.getPrompt({ name: "sleep_deep_dive", arguments: {} });
+  assert.match(sleepLatest.messages[0].content.text, /health_get_sleep\(days: 3, detail: "curve"\)/);
+  assert.match(sleepLatest.messages[0].content.text, /health_get_timeseries/);
+
+  const sleepDate = await client.getPrompt({ name: "sleep_deep_dive", arguments: { date: "2026-09-06" } });
+  assert.match(sleepDate.messages[0].content.text, /health:\/\/day\/2026-09-06/);
+  assert.match(sleepDate.messages[0].content.text, /detail: "curve"/);
+
+  await assert.rejects(
+    client.getPrompt({ name: "sleep_deep_dive", arguments: { date: "2026-02-30" } }),
+    /date must be YYYY-MM-DD/,
+  );
+
   await client.close();
   await server.close();
 });
@@ -947,7 +1387,6 @@ test("cycle annotations are dynamic and never written into day files", () => {
   storeCycleConfig(dir, confirmedCycle);
   const records = readHealthRecords(dir, 1, "all", new Date("2026-09-05T12:00:00+08:00"));
   assert.deepEqual(records[0].cycle, { period_day: 5, confirmed: true });
-  assert.match(buildSummaryText(records), /经期第5天/);
   assert.equal(readDay(dir, "2026-09-05").cycle, undefined);
 });
 
@@ -1095,7 +1534,7 @@ test("the night's report reads back whole, not just its score", (t) => {
   // A day the watch sent no report for carries null, not an empty object.
   mergeHealthData(dir, { date: "2026-09-05", steps: { total: 1000 } });
 
-  const summaries = readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).summaries;
+  const summaries = readDailyToolResult(dir, { days: 1 }).summaries;
   assert.deepEqual(summaries[0].sleep_stats, readDay(dir, today).sleep_stats[0], "the report goes out as it was sent");
   assert.equal(summaries[0].sleep_stats.fall_asleep_time, `${today}T23:12:00+08:00`);
   assert.equal(summaries[0].sleep_stats.min_hrv_baseline, 35);
@@ -1130,7 +1569,7 @@ test("workouts merge by start time and read back on their own", (t) => {
   assert.equal(record.workouts.length, 1, "the same start time must overwrite, not append");
   assert.equal(record.workouts[0].distance_m, 5150);
 
-  const result = readHealthToolResult(dir, { data_type: "workouts", time_range: "today" });
+  const result = readDailyToolResult(dir, { days: 1, include: ["workouts"] });
   assert.deepEqual(result.recent_workout_list, [{
     type: "running",
     name: "Morning run",
@@ -1170,7 +1609,7 @@ test("a workout reads back with its zones and the watch's own figures", (t) => {
     }],
   });
 
-  const [workout] = readHealthToolResult(dir, { data_type: "workouts", time_range: "today" }).recent_workout_list;
+  const [workout] = readDailyToolResult(dir, { days: 1, include: ["workouts"] }).recent_workout_list;
 
   assert.equal(workout.end, "9/6 08:05");
   assert.equal(workout.max_heart_rate, 153);
@@ -1201,7 +1640,7 @@ test("a workout the watch reported no numbers for reads as its span alone", (t) 
     }],
   });
 
-  const result = readHealthToolResult(dir, { data_type: "workouts", time_range: "today" });
+  const result = readDailyToolResult(dir, { days: 1, include: ["workouts"] });
   assert.deepEqual(Object.keys(result.recent_workout_list[0]).sort(), ["duration_minutes", "duration_text", "end", "start", "type"]);
 });
 
@@ -1224,9 +1663,16 @@ test("series returns the day's timestamped readings and sleep stages unaggregate
   });
   mergeHealthData(dir, { date: "2026-09-05", steps: { total: 1000 } });
 
-  const result = readHealthToolResult(dir, { data_type: "series", days: 2 });
-  assert.equal(result.data_type, "series");
-  const day = result.series[0];
+  const result = readHealthToolResult(dir, {
+    data_type: "timeseries",
+    days: 2,
+    resolution: "raw",
+    metrics: ["heart_rate", "stress", "hrv", "sleep_sessions", "sleep_stats", "emotions", "sleep_apnea"],
+  });
+  assert.equal(result.data_type, "timeseries");
+  const [prevDay, day] = result.timeseries;
+  assert.equal(prevDay.date, "2026-09-05");
+  assert.equal(day.date, "2026-09-06");
   assert.deepEqual(day.stress, [{ ts: "2026-09-06T08:00:00+08:00", value: 40, level: 2 }]);
   assert.deepEqual(day.hrv, [{ ts: "2026-09-06T08:00:00+08:00", value: 42 }]);
   assert.equal(day.heart_rate, undefined, "a series the day holds no readings for stays absent");
@@ -1236,8 +1682,8 @@ test("series returns the day's timestamped readings and sleep stages unaggregate
   assert.deepEqual(day.sleep_stats, [{ timestamp: "2026-09-06T07:00:00+08:00", sleep_score: 88, bed_time: "2026-09-05T22:40:00+08:00" }]);
   assert.deepEqual(day.emotions[0], { timestamp: "2026-09-06T10:00:00+08:00", last_timestamp: "2026-09-06T09:55:00+08:00", status: 2, valence: 3, arousal: 4 });
   assert.deepEqual(day.sleep_apnea[0], { timestamp: "2026-09-06T03:00:00+08:00", last_timestamp: "2026-09-06T02:55:00+08:00", level: 1 });
-  assert.equal(result.series[1].emotions, undefined, "a day the watch reported none for carries none");
-  assert.equal(result.series[1].sleep_stats, undefined);
+  assert.equal(prevDay.emotions, undefined, "a day the watch reported none for carries none");
+  assert.equal(prevDay.sleep_stats, undefined);
 });
 
 test("invalid calendar dates are rejected and repeated clear stays successful", () => {
@@ -1358,7 +1804,7 @@ test("落盘的睡眠阶段进 walk，深睡那一半按倍率充", (t) => {
   });
   const deep = stageRate(BB_PARAMS.deep_sleep_charge_multiplier); const light = stageRate(BB_PARAMS.light_sleep_charge_multiplier);
   // 充/耗电按 0.1 取整后给出，避开整段电量在 .5 上取整的边界。
-  const charged = readHealthToolResult(dir, { data_type: "body_battery", time_range: "today" }).body_battery.contributions.sleep_recovery.charged;
+  const charged = readDailyToolResult(dir, { days: 1, include: ["body_battery"] }).body_battery.contributions.sleep_recovery.charged;
   nearRounded1(charged, chargeFor([...minuteSegments(60, deep), ...minuteSegments(180, light)]) - BB_PARAMS.initial_level);
   assert.ok(charged > chargeFor(minuteSegments(240, light)) - BB_PARAMS.initial_level, "深睡那一小时比浅睡充得更多");
 });
@@ -1518,9 +1964,9 @@ test("小睡不按睡眠速率充电，也不产生睡眠事件", (t) => {
   const withNapDir = tmpDataDir(); const withoutNapDir = tmpDataDir();
   mergeHealthData(withNapDir, snapshot([night, nap]));
   mergeHealthData(withoutNapDir, snapshot([night]));
-  const query = { data_type: "body_battery", time_range: "today" };
-  const withNap = readHealthToolResult(withNapDir, query).body_battery;
-  const withoutNap = readHealthToolResult(withoutNapDir, query).body_battery;
+  const query = { days: 1, include: ["body_battery"] };
+  const withNap = readDailyToolResult(withNapDir, query).body_battery;
+  const withoutNap = readDailyToolResult(withoutNapDir, query).body_battery;
   near(withNap.level, withoutNap.level);
   assert.deepEqual(withNap.contributions, withoutNap.contributions);
   assert.deepEqual(withNap.events, withoutNap.events);
@@ -1611,7 +2057,7 @@ test("the battery stays within its bounds", () => {
 test("body battery reads through the tool, and is absent before the first night", (t) => {
   freezeClock(t);
   const dir = tmpDataDir();
-  assert.equal(readHealthToolResult(dir, { data_type: "body_battery" }).body_battery, null);
+  assert.equal(readDailyToolResult(dir, { include: ["body_battery"] }).body_battery, null);
 
   const minutes = Array.from({ length: 420 }, (_, index) => new Date(Date.parse("2026-09-05T23:00:00+08:00") + index * 60000).toISOString());
   mergeHealthData(dir, {
@@ -1621,13 +2067,13 @@ test("body battery reads through the tool, and is absent before the first night"
     resting_heart_rate: [{ timestamp: "2026-09-06T06:00:00+08:00", value: 50 }],
     sleep: [{ session_start_time: "2026-09-05T23:00:00+08:00", session_end_time: "2026-09-06T06:00:00+08:00", duration_seconds: 25200, stages: [] }],
   });
-  const battery = readHealthToolResult(dir, { data_type: "body_battery", time_range: "today" }).body_battery;
+  const battery = readDailyToolResult(dir, { days: 1, include: ["body_battery"] }).body_battery;
   assert.ok(battery.level > BB_PARAMS.initial_level);
   assert.equal(battery.as_of, "9/6 06:00", "the walk ends at the latest reading, here the night's end");
   assert.equal(battery.observed_max_heart_rate, 52);
   assert.equal(battery.max_heart_rate_setting, BB_PARAMS.max_heart_rate);
   assert.deepEqual(battery.daily.map((day) => day.date), ["2026-09-06"], "only the asked days are shown");
-  const history = readHealthToolResult(dir, { data_type: "body_battery", days: 3 }).body_battery;
+  const history = readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery;
   assert.equal(history.level, battery.level);
   assert.equal(history.as_of, battery.as_of);
   assert.deepEqual(history.curve.filter((point) => point.time.startsWith("9/6 ")), battery.curve);
@@ -1850,13 +2296,13 @@ test("补传同一睡眠的清醒阶段，与一次完整上传得到相同电�
   mergeHealthData(resentDir, { date: data.date, sleep: [corrected] });
   mergeHealthData(completeDir, { ...data, sleep: [corrected] });
   assert.deepEqual(readDay(resentDir, data.date).sleep_sessions, readDay(completeDir, data.date).sleep_sessions);
-  const query = { data_type: "body_battery", time_range: "today" };
-  const resent = readHealthToolResult(resentDir, query).body_battery;
-  assert.deepEqual(resent, readHealthToolResult(completeDir, query).body_battery);
+  const query = { days: 1, include: ["body_battery"] };
+  const resent = readDailyToolResult(resentDir, query).body_battery;
+  assert.deepEqual(resent, readDailyToolResult(completeDir, query).body_battery);
   const lightRate = BB_PARAMS.sleep_charge_per_minute; const restRate = BB_PARAMS.rest_charge_per_stress_point * 5;
   assert.equal(resent.level, Math.round(chargeFor([...minuteSegments(60, lightRate), ...minuteSegments(120, restRate), ...minuteSegments(60, lightRate)])));
   mergeHealthData(resentDir, { date: data.date, sleep: [corrected] });
-  assert.deepEqual(readHealthToolResult(resentDir, query).body_battery, resent);
+  assert.deepEqual(readDailyToolResult(resentDir, query).body_battery, resent);
 });
 
 test("电量工具保留非整分钟时间，缺少基线时降级成结构化的 uncomputable", async (t) => {
@@ -1874,21 +2320,21 @@ test("电量工具保留非整分钟时间，缺少基线时降级成结构化�
   await server.connect(serverTransport);
   await client.connect(clientTransport);
   t.after(async () => { await client.close(); await server.close(); });
-  const degraded = await client.callTool({ name: "health_read", arguments: { data_type: "body_battery" } });
+  const degraded = await client.callTool({ name: "health_get_daily", arguments: { include: ["body_battery"] } });
   const answered = JSON.parse(degraded.content[0].text);
   assert.notEqual(degraded.isError, true, "缺基线不再让整次工具调用失败");
   assert.equal(answered.success, true);
   assert.deepEqual(answered.body_battery, { status: "uncomputable", reason: "missing_resting_heart_rate", date: "2026-09-06" });
 
   mergeHealthData(dir, { date: "2026-09-06", resting_heart_rate: [{ timestamp: end, value: 50 }] });
-  const battery = readHealthToolResult(dir, { data_type: "body_battery", days: 1 }).body_battery;
+  const battery = readDailyToolResult(dir, { days: 1, include: ["body_battery"] }).body_battery;
   assert.equal(battery.as_of, "9/6 01:01:45.500");
   assert.equal(battery.curve[0].time, "9/6 01:00:15.250");
   assert.equal(battery.curve.at(-1).time, battery.as_of);
   assert.equal(battery.events.find((event) => event.type === "activity").end, battery.as_of);
 });
 
-test("all 补齐运动、睡眠报告、身体电量和训练负荷，缺基线只降级身体电量", (t) => {
+test("daily 组合读取返回摘要、运动与身体电量，缺基线仅降级身体电量", (t) => {
   freezeClock(t);
   const date = "2026-09-06";
   const day = {
@@ -1900,18 +2346,17 @@ test("all 补齐运动、睡眠报告、身体电量和训练负荷，缺基线�
   };
   const dir = tmpDataDir();
   mergeHealthData(dir, { ...day, resting_heart_rate: [{ timestamp: `${date}T06:00:00+08:00`, value: 50 }] });
-  const all = readHealthToolResult(dir, { data_type: "all" });
-  assert.equal(all.data_type, "all");
-  assert.equal(all.recent_workout_list.length, 1);
-  assert.ok(Array.isArray(all.recent_sleep_stats_list), "睡眠报告跟着 all 一起给出");
-  assert.ok(all.body_battery.level > 0);
-  assert.equal(all.training_load.summary.date, date);
-  assert.equal("series" in all, false, "all 不含 series，原始序列要单独按 data_type: series 取");
+  const daily = readDailyToolResult(dir, { include: ["summary", "workouts", "body_battery"] });
+  assert.equal(daily.data_type, "daily");
+  assert.equal(daily.summaries.length, 1);
+  assert.equal(daily.recent_workout_list.length, 1);
+  assert.ok(daily.body_battery.level > 0);
+  assert.equal(readHealthToolResult(dir, { data_type: "training_load" }).training_load.summary.date, date);
 
   // 缺静息基线时只有身体电量降级，同一份记录里的其他字段照常给出，整次读取不失败。
   const noBaseline = tmpDataDir();
   mergeHealthData(noBaseline, day);
-  const degraded = readHealthToolResult(noBaseline, { data_type: "all" });
+  const degraded = readDailyToolResult(noBaseline, { include: ["summary", "workouts", "body_battery"] });
   assert.deepEqual(degraded.body_battery, { status: "uncomputable", reason: "missing_resting_heart_rate", date });
   assert.equal(degraded.success, true);
   assert.equal(degraded.recent_workout_list.length, 1);
@@ -1927,7 +2372,7 @@ test("一分钟步数整日快照替换旧五分钟桶，重传和清空都不�
   assert.equal(readDay(dir, date).steps.samples.length, 8);
   mergeHealthData(dir, snapshot);
   assert.equal(readDay(dir, date).steps.total, 80);
-  assert.equal(readHealthToolResult(dir, { data_type: "series" }).series[0].steps_bucket_seconds, 60);
+  assert.equal(readHealthToolResult(dir, { data_type: "timeseries", resolution: "raw", metrics: ["steps"] }).timeseries[0].steps_bucket_seconds, 60);
   mergeHealthData(dir, { date, steps_bucket_seconds: 60, steps: [] });
   assert.equal(readDay(dir, date).steps.total, 0);
   assert.deepEqual(readDay(dir, date).steps.samples, []);
@@ -1944,7 +2389,7 @@ test("覆盖区间采用整日替换，空快照移除旧分段，省略字段�
   assert.equal(readDay(dir, date).heart_rate_coverage.length, 2);
   mergeHealthData(dir, { date, stress: [] });
   assert.equal(readDay(dir, date).heart_rate_coverage.length, 2);
-  assert.equal(readHealthToolResult(dir, { data_type: "series" }).series[0].heart_rate_coverage.length, 2);
+  assert.equal(readHealthToolResult(dir, { data_type: "timeseries", resolution: "raw", metrics: ["heart_rate_coverage"] }).timeseries[0].heart_rate_coverage.length, 2);
   mergeHealthData(dir, { date, heart_rate_coverage: [] });
   assert.deepEqual(readDay(dir, date).heart_rate_coverage, []);
   assert.throws(() => mergeHealthData(dir, { date, heart_rate_coverage: [range("09:00", "08:00", "missing")] }), /heart_rate_coverage/);
@@ -2118,9 +2563,9 @@ test("运动恢复心率跨午夜不被运动结束截断，补传与一次上�
   mergeHealthData(partialDir, { date: day, workouts: [{ ...workout, heart_rate: points.slice(0, 6) }] });
   mergeHealthData(partialDir, { date: day, workouts: [workout] });
   mergeHealthData(fullDir, { date: day, workouts: [workout] });
-  const request = { data_type: "body_battery", days: 3 };
-  const result = readHealthToolResult(partialDir, request).body_battery;
-  assert.deepEqual(result, readHealthToolResult(fullDir, request).body_battery);
+  const request = { days: 3, include: ["body_battery"] };
+  const result = readDailyToolResult(partialDir, request).body_battery;
+  assert.deepEqual(result, readDailyToolResult(fullDir, request).body_battery);
   assert.equal(result.as_of, "9/6 00:00:30");
   assert.deepEqual(result.daily.map((value) => value.date), [day, nextDay]);
   assert.equal(result.observed_max_heart_rate, 140);
@@ -2128,13 +2573,13 @@ test("运动恢复心率跨午夜不被运动结束截断，补传与一次上�
   // 运动一开始就作废了运动前的压力读数（这条记录里只有那一份），运动结束后的 30 秒没有新样本，
   // 按 stress_unavailable 估算，所以整段历史带缺测标记。
   assert.equal(result.estimated, true);
-  const raw = readHealthToolResult(partialDir, { data_type: "series", days: 3 }).series[0];
+  const raw = readHealthToolResult(partialDir, { data_type: "timeseries", days: 3, resolution: "raw", metrics: ["workouts"] }).timeseries[0];
   assert.deepEqual(raw.workouts[0].heart_rate, points);
-  const today = readHealthToolResult(partialDir, { data_type: "body_battery", days: 1 }).body_battery;
+  const today = readDailyToolResult(partialDir, { days: 1, include: ["body_battery"] }).body_battery;
   assert.equal(today.level, result.level);
   assert.deepEqual(today.contributions, result.contributions);
   mergeHealthData(partialDir, { date: day, workouts: [workout] });
-  assert.deepEqual(readHealthToolResult(partialDir, request).body_battery, result);
+  assert.deepEqual(readDailyToolResult(partialDir, request).body_battery, result);
 });
 
 // 与 formatLocalClock 同一个坑：本地午夜那个小时必须读作 00:00，不能读作 24:00。
@@ -2248,6 +2693,39 @@ test("训练负荷明细给出每场运动的三种口径、覆盖时间与分�
   assert.equal(cycling.loads.trimp_integrated.load, 32.9);
 });
 
+test("训练负荷按 activity 筛选时，workouts 明细与历史/窗口计数同步过滤", (t) => {
+  freezeClock(t);
+  const dir = trainingFixtures(tmpDataDir());
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 窗口外再加一场跑步，区分 workouts_in_history 与 workouts_in_window。
+  mergeHealthData(dir, {
+    date: "2026-09-01",
+    resting_heart_rate: [{ timestamp: "2026-09-01T06:00:00+08:00", value: 50 }],
+    workouts: [{
+      timestamp: "2026-09-01T07:00:00+08:00", duration_seconds: 1800,
+      activity: "running", avg_heart_rate: 135, workout_load: 20,
+    }],
+  });
+
+  const running = tlRead(dir, { days: 2, activity: "running", training_load_detail: "workouts" });
+  assert.equal(running.activity, "running");
+  assert.equal(running.metadata.workouts_in_history, 2);
+  assert.equal(running.metadata.workouts_in_window, 1);
+  assert.deepEqual(running.workouts.map((w) => w.type), ["running"]);
+
+  const cycling = tlRead(dir, { days: 2, activity: "indoor_cycling", training_load_detail: "workouts" });
+  assert.equal(cycling.metadata.workouts_in_history, 1);
+  assert.equal(cycling.metadata.workouts_in_window, 1);
+  assert.deepEqual(cycling.workouts.map((w) => w.type), ["indoor_cycling"]);
+
+  const absent = tlRead(dir, { days: 2, activity: "swimming", training_load_detail: "workouts" });
+  assert.deepEqual(absent.daily, []);
+  assert.equal(absent.summary, null);
+  assert.equal(absent.metadata.workouts_in_history, 0);
+  assert.equal(absent.metadata.workouts_in_window, 0);
+  assert.deepEqual(absent.workouts, []);
+});
+
 test("改查询窗口不改变同一天的训练负荷结果", (t) => {
   freezeClock(t);
   const dir = trainingFixtures(tmpDataDir());
@@ -2322,7 +2800,7 @@ test("最大心率取自两个算法共用的配置文件", (t) => {
     stress: minutes.filter((_, index) => index % 10 === 0).map((timestamp) => ({ timestamp, value: 18, level: 1 })),
     sleep: [{ session_start_time: "2026-09-05T23:00:00+08:00", session_end_time: "2026-09-06T06:00:00+08:00", duration_seconds: 25200, stages: [] }],
   });
-  const battery = readHealthToolResult(dir, { data_type: "body_battery", days: 3 }).body_battery;
+  const battery = readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery;
   assert.equal(battery.max_heart_rate_setting, MAX_HEART_RATE);
   assert.equal(readJson("body-battery.json").max_heart_rate, undefined, "身体电量参数文件里不再另存一份最大心率");
   assert.equal(tlRead(dir, { days: 3 }).metadata.parameters.max_heart_rate, MAX_HEART_RATE);
@@ -2340,7 +2818,7 @@ test("daily summary separates main_sleep_min from naps and current_status keeps 
       morningSleepSpan("13:00:00", "13:45:00", "nap"),
     ],
   });
-  const summary = readHealthToolResult(dir, { data_type: "daily_summary", time_range: "today" }).summaries[0];
+  const summary = readDailyToolResult(dir, { days: 1 }).summaries[0];
   assert.equal(summary.sleep.duration_min, 405);
   assert.equal(summary.sleep.main_sleep_min, 360);
   assert.equal(summary.sleep.nap_min, 45);
@@ -2355,7 +2833,7 @@ test("daily summary separates main_sleep_min from naps and current_status keeps 
   const napOnlyDir = tmpDataDir();
   t.after(() => fs.rmSync(napOnlyDir, { recursive: true }));
   mergeHealthData(napOnlyDir, { date, sleep: [morningSleepSpan("13:00:00", "13:30:00", "nap")] });
-  const napOnlySummary = readHealthToolResult(napOnlyDir, { data_type: "daily_summary", time_range: "today" }).summaries[0];
+  const napOnlySummary = readDailyToolResult(napOnlyDir, { days: 1 }).summaries[0];
   assert.equal(napOnlySummary.sleep.main_sleep_min, 0);
   assert.equal(napOnlySummary.sleep.nap_min, 30);
   const napOnlyStatus = readHealthToolResult(napOnlyDir, { data_type: "current_status" });
@@ -2373,7 +2851,7 @@ test("daily summary separates main_sleep_min from naps and current_status keeps 
       morningSleepSpan("14:00:00", "14:30:00", "nap"),
     ],
   });
-  const resumedSummary = readHealthToolResult(resumedDir, { data_type: "daily_summary", time_range: "today" }).summaries[0];
+  const resumedSummary = readDailyToolResult(resumedDir, { days: 1 }).summaries[0];
   assert.equal(resumedSummary.sleep.main_sleep_min, 371);
   assert.equal(resumedSummary.sleep.nap_min, 30);
   assert.equal(resumedSummary.sleep.duration_min, 401);
@@ -2573,69 +3051,70 @@ test("intraday adaptively downsamples across all tiers and supports drill-down, 
     [{ days: 5 }, 60],
   ];
   for (const [args, expectedStep] of tierCases) {
-    const res = readHealthToolResult(dir, { data_type: "intraday", ...args });
+    const res = readHealthToolResult(dir, { data_type: "timeseries", ...args });
     assert.equal(res.step_min, expectedStep, JSON.stringify(args));
   }
 
   // 15 分钟整日聚合：按桶统计 avg/min/max/n，步数求和，默认不带 heart_rate_coverage。
-  const oneDay = readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-05", to: "2026-09-05" });
-  assert.equal(oneDay.time_range, "custom");
+  const oneDay = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-05", to: "2026-09-05" });
+  assert.equal(oneDay.data_type, "timeseries");
+  assert.equal(Object.hasOwn(oneDay, "time_range"), false);
   assert.equal(oneDay.days, 1);
   assert.equal(oneDay.step_min, 15);
   assert.match(oneDay.note, /15-min/);
-  assert.equal(oneDay.intraday.length, 1);
-  assert.deepEqual(oneDay.intraday[0].heart_rate, [
+  assert.equal(oneDay.timeseries.length, 1);
+  assert.deepEqual(oneDay.timeseries[0].heart_rate, [
     { t: "10:00", avg: 75, min: 70, max: 80, n: 2 },
     { t: "10:15", avg: 90, min: 90, max: 90, n: 1 },
   ]);
-  assert.deepEqual(oneDay.intraday[0].steps, [{ t: "10:00", sum: 200 }]);
-  assert.deepEqual(oneDay.intraday[0].temperature, [{ t: "10:00", avg: 36.4, min: 36.4, max: 36.4, n: 1 }]);
-  assert.equal(oneDay.intraday[0].heart_rate_coverage, undefined, "默认只返回 6 类数值曲线");
+  assert.deepEqual(oneDay.timeseries[0].steps, [{ t: "10:00", sum: 200 }]);
+  assert.deepEqual(oneDay.timeseries[0].temperature, [{ t: "10:00", avg: 36.4, min: 36.4, max: 36.4, n: 1 }]);
+  assert.equal(oneDay.timeseries[0].heart_rate_coverage, undefined, "默认只返回 6 类数值曲线");
 
   // 缩小 from/to 到 <=2h 自动下钻为 1 分钟，且精确截窗。
-  const drill = readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-05T10:00:00+08:00", to: "2026-09-05T10:10:00+08:00", metrics: ["heart_rate", "steps"] });
+  const drill = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-05T10:00:00+08:00", to: "2026-09-05T10:10:00+08:00", metrics: ["heart_rate", "steps"] });
   assert.equal(drill.step_min, 1);
-  assert.deepEqual(drill.intraday[0].heart_rate, [
+  assert.deepEqual(drill.timeseries[0].heart_rate, [
     { t: "10:01", avg: 70, min: 70, max: 70, n: 1 },
     { t: "10:04", avg: 80, min: 80, max: 80, n: 1 },
   ]);
-  assert.deepEqual(drill.intraday[0].steps, [
+  assert.deepEqual(drill.timeseries[0].steps, [
     { t: "10:01", sum: 120 },
     { t: "10:04", sum: 80 },
   ]);
-  assert.equal(drill.intraday[0].spo2, undefined);
+  assert.equal(drill.timeseries[0].spo2, undefined);
 
   // 显式 bucket_minutes 覆盖自适应，resolution='raw' 返回原始点，多日按日期升序。
-  const custom = readHealthToolResult(dir, { data_type: "intraday", days: 2, metrics: ["heart_rate"], bucket_minutes: 30 });
+  const custom = readHealthToolResult(dir, { data_type: "timeseries", days: 2, metrics: ["heart_rate"], bucket_minutes: 30 });
   assert.equal(custom.step_min, 30);
   assert.equal(custom.resolution, "custom");
-  assert.deepEqual(custom.intraday.map((day) => day.date), ["2026-09-05", "2026-09-06"]);
-  assert.deepEqual(custom.intraday[0].heart_rate, [{ t: "10:00", avg: 80, min: 70, max: 90, n: 3 }]);
+  assert.deepEqual(custom.timeseries.map((day) => day.date), ["2026-09-05", "2026-09-06"]);
+  assert.deepEqual(custom.timeseries[0].heart_rate, [{ t: "10:00", avg: 80, min: 70, max: 90, n: 3 }]);
 
-  const raw = readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-05 10:00", to: "2026-09-05 10:05", metrics: ["heart_rate"], resolution: "raw" });
+  const raw = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-05 10:00", to: "2026-09-05 10:05", metrics: ["heart_rate"], resolution: "raw" });
   assert.equal(raw.step_min, null);
   assert.equal(raw.resolution, "raw");
-  assert.deepEqual(raw.intraday[0].heart_rate, [
+  assert.deepEqual(raw.timeseries[0].heart_rate, [
     { ts: "2026-09-05T10:01:00+08:00", bpm: 70 },
     { ts: "2026-09-05T10:04:00+08:00", bpm: 80 },
   ]);
 
   // 单边 from（默认到 now）、单边 to（默认从当日零点起），以及微秒/空格带时区 ISO 时间戳。
-  const fromOnly = readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-06 07:00", metrics: ["heart_rate"] });
+  const fromOnly = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-06 07:00", metrics: ["heart_rate"] });
   assert.equal(fromOnly.window.to, FROZEN_NOW.toISOString());
-  assert.deepEqual(fromOnly.intraday[0].heart_rate.map((p) => p.avg), [64]);
+  assert.deepEqual(fromOnly.timeseries[0].heart_rate.map((p) => p.avg), [64]);
 
-  const toOnly = readHealthToolResult(dir, { data_type: "intraday", to: "2026-09-05 10:10", metrics: ["heart_rate"] });
+  const toOnly = readHealthToolResult(dir, { data_type: "timeseries", to: "2026-09-05 10:10", metrics: ["heart_rate"] });
   assert.equal(toOnly.window.from_local, "9/5 00:00");
-  assert.equal(toOnly.intraday[0].heart_rate.reduce((sum, p) => sum + p.n, 0), 2);
+  assert.equal(toOnly.timeseries[0].heart_rate.reduce((sum, p) => sum + p.n, 0), 2);
 
   const isoVariants = readHealthToolResult(dir, {
-    data_type: "intraday",
+    data_type: "timeseries",
     from: "2026-09-05T10:00:00.123456+08:00",
     to: "2026-09-05 10:10:00+08:00",
     metrics: ["heart_rate"],
   });
-  assert.equal(isoVariants.intraday[0].heart_rate.length, 2);
+  assert.equal(isoVariants.timeseries[0].heart_rate.length, 2);
 
   // 修改 intraday.json 立即生效，note 里的下钻阈值同步跟随配置。
   const intradayParams = readJson("intraday.json");
@@ -2644,13 +3123,13 @@ test("intraday adaptively downsamples across all tiers and supports drill-down, 
     ? JSON.stringify({ ...intradayParams, tiers: [{ max_span_minutes: 60, step_minutes: 1 }, { max_span_minutes: 1440, step_minutes: 20 }] })
     : readFileSync(file, ...args));
   t.after(() => intradayMock.mock.restore());
-  const tuned = readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-05", to: "2026-09-05", metrics: ["heart_rate"] });
+  const tuned = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-05", to: "2026-09-05", metrics: ["heart_rate"] });
   assert.equal(tuned.step_min, 20);
   assert.match(tuned.note, /<=60 min/);
   intradayMock.mock.restore();
 });
 
-test("series supports metrics filtering, from/to interval overlap and rejects invalid parameters", async (t) => {
+test("timeseries supports metrics filtering, from/to interval overlap and rejects invalid parameters", async (t) => {
   freezeClock(t);
   const dir = tmpDataDir();
   t.after(() => fs.rmSync(dir, { recursive: true }));
@@ -2686,14 +3165,15 @@ test("series supports metrics filtering, from/to interval overlap and rejects in
 
   // 不传 days，仅凭 from/to 自动定位 4 天前的历史日期，且按重叠关系过滤区间型数据（coverage 按半开区间排除边界相邻段）。
   const filtered = readHealthToolResult(dir, {
-    data_type: "series",
+    data_type: "timeseries",
     from: "2026-09-02 07:00",
     to: "2026-09-02 08:00",
+    resolution: "raw",
     metrics: ["heart_rate", "workouts", "heart_rate_coverage", "sleep_sessions", "sleep_stats"],
   });
   assert.equal(filtered.days, 1);
   assert.equal(filtered.window.span_minutes, 60);
-  const [day] = filtered.series;
+  const [day] = filtered.timeseries;
   assert.equal(day.date, "2026-09-02");
   assert.deepEqual(day.heart_rate, [{ ts: "2026-09-02T07:00:00+08:00", bpm: 60 }]);
   assert.equal(day.stress, undefined, "未请求的指标不返回");
@@ -2702,29 +3182,31 @@ test("series supports metrics filtering, from/to interval overlap and rejects in
   assert.equal(day.sleep_sessions.length, 1);
   assert.equal(day.sleep_stats.length, 1, "sleep_stats 按入睡-醒来区间与查询窗重叠命中");
 
-  // series 显式开启降采样（resolution='auto' 与 bucket_minutes）。
-  const seriesAuto = readHealthToolResult(dir, { data_type: "series", from: "2026-09-02", to: "2026-09-02", metrics: ["heart_rate"], resolution: "auto" });
+  // timeseries 显式开启降采样（resolution='auto' 与 bucket_minutes）。
+  const seriesAuto = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-02", to: "2026-09-02", metrics: ["heart_rate"], resolution: "auto" });
   assert.equal(seriesAuto.step_min, 15);
   assert.equal(seriesAuto.resolution, "auto");
-  assert.deepEqual(seriesAuto.series[0].heart_rate, [
+  assert.deepEqual(seriesAuto.timeseries[0].heart_rate, [
     { t: "07:00", avg: 60, min: 60, max: 60, n: 1 },
     { t: "09:00", avg: 75, min: 75, max: 75, n: 1 },
   ]);
-  const seriesCustom = readHealthToolResult(dir, { data_type: "series", from: "2026-09-02", to: "2026-09-02", metrics: ["heart_rate"], bucket_minutes: 600 });
+  const seriesCustom = readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-02", to: "2026-09-02", metrics: ["heart_rate"], bucket_minutes: 600 });
   assert.equal(seriesCustom.step_min, 600);
   assert.equal(seriesCustom.resolution, "custom");
-  assert.deepEqual(seriesCustom.series[0].heart_rate, [{ t: "00:00", avg: 67.5, min: 60, max: 75, n: 2 }]);
+  assert.deepEqual(seriesCustom.timeseries[0].heart_rate, [{ t: "00:00", avg: 67.5, min: 60, max: 75, n: 2 }]);
 
-  // 非法或冲突参数必须明确报错，不静默兜底。
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", from: "2026-09-02 10:00", to: "2026-09-02 09:00" }), /earlier/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", from: "2026-02-30", to: "2026-03-01" }), /valid/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", from: "2026-06-01", to: "2026-09-06" }), /62 days/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "series", metrics: [] }), /non-empty/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "series", metrics: ["bogus"] }), /unknown metric/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", bucket_minutes: 0 }), /bucket_minutes/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", resolution: "raw", bucket_minutes: 10 }), /raw/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday", resolution: "raw", bucket_minutes: 0 }), /raw/);
-  assert.throws(() => readHealthToolResult(dir, { data_type: "series", resolution: "raw", bucket_minutes: 10 }), /raw/);
+  // 非法或冲突参数必须明确报错，不静默兜底（含已下线的旧 data_type）。
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", from: "2026-09-02 10:00", to: "2026-09-02 09:00" }), /earlier/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", from: "2026-02-30", to: "2026-03-01" }), /valid/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", from: "2026-06-01", to: "2026-09-06" }), /62 days/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", metrics: [] }), /non-empty/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", metrics: ["bogus"] }), /unknown metric/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", bucket_minutes: 0 }), /bucket_minutes/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", resolution: "raw", bucket_minutes: 10 }), /raw/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "timeseries", resolution: "raw", bucket_minutes: 0 }), /raw/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "intraday" }), /unknown data_type/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "series" }), /unknown data_type/);
+  assert.throws(() => readHealthToolResult(dir, { data_type: "all" }), /unknown data_type/);
   assert.throws(() => readHealthToolResult(dir, { data_type: "sleep", sleep_detail: "invalid" }), /sleep_detail/);
 
   // 通过 MCP 协议调用非法时间窗返回结构化 isError: true。
@@ -2733,8 +3215,827 @@ test("series supports metrics filtering, from/to interval overlap and rejects in
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await server.connect(serverTransport);
   await client.connect(clientTransport);
-  const bad = await client.callTool({ name: "health_read", arguments: { data_type: "intraday", from: "2026-09-02 12:00", to: "2026-09-02 10:00" } });
+  const bad = await client.callTool({ name: "health_get_timeseries", arguments: { from: "2026-09-02 12:00", to: "2026-09-02 10:00" } });
   assert.equal(bad.isError, true);
   await client.close();
   await server.close();
+});
+
+test("损坏或非对象日文件使 body_battery 与 training_load 降级为 uncomputable，不炸毁 all 也不静默覆盖原文件", (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  mergeHealthData(dir, {
+    date: "2026-09-06",
+    steps: { total: 4200 },
+    heart_rate: [{ timestamp: "2026-09-06T08:00:00+08:00", value: 68 }],
+    resting_heart_rate: [{ timestamp: "2026-09-06T06:00:00+08:00", value: 52 }],
+    sleep: [{
+      session_start_time: "2026-09-05T23:00:00+08:00",
+      session_end_time: "2026-09-06T06:30:00+08:00",
+      duration_seconds: 27000,
+      stages: [],
+    }],
+    workouts: [{
+      timestamp: "2026-09-06T07:00:00+08:00",
+      end_time: "2026-09-06T07:30:00+08:00",
+      duration_seconds: 1800,
+      activity: "running",
+      avg_heart_rate: 140,
+      workout_load: 30,
+    }],
+  });
+
+  const corruptFile = path.join(dir, "2026-09-05.json");
+  const expected = { status: "uncomputable", reason: "corrupt_day_file", date: "2026-09-05", file: "2026-09-05.json" };
+
+  for (const payload of ["{broken json", "", "null", "123", "[]"]) {
+    fs.writeFileSync(corruptFile, payload);
+
+    assert.deepEqual(readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery, expected);
+    assert.deepEqual(readHealthToolResult(dir, { data_type: "training_load", days: 3 }).training_load, expected);
+
+    const daily = readDailyToolResult(dir, { days: 3, include: ["summary", "workouts", "body_battery"] });
+    assert.equal(daily.success, true);
+    assert.deepEqual(daily.summaries.map((s) => s.date), ["2026-09-06"]);
+    assert.equal(daily.recent_workout_list.length, 1);
+    assert.deepEqual(daily.body_battery, expected);
+
+    // 写入路径遇到已存在但损坏的日文件必须拒绝覆盖，保留现场。
+    assert.throws(
+      () => mergeHealthData(dir, { date: "2026-09-05", steps: { total: 100 } }),
+      (error) => error.code === "CORRUPT_DAY_FILE" && error.file === "2026-09-05.json",
+    );
+    assert.equal(fs.readFileSync(corruptFile, "utf8"), payload);
+
+    // 跨日睡眠落盘到损坏日文件时同样拒绝覆盖。
+    assert.throws(
+      () => mergeHealthData(dir, {
+        date: "2026-09-06",
+        sleep: [{
+          session_start_time: "2026-09-04T23:00:00+08:00",
+          session_end_time: "2026-09-05T07:00:00+08:00",
+          duration_seconds: 28800,
+          stages: [],
+        }],
+      }),
+      (error) => error.code === "CORRUPT_DAY_FILE" && error.file === "2026-09-05.json",
+    );
+    assert.equal(fs.readFileSync(corruptFile, "utf8"), payload);
+  }
+});
+
+test("health://day/{date} throws InternalError with filename on corrupt day files and InvalidParams when genuinely missing", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  mergeHealthData(dir, { date: "2026-09-06", steps: { total: 5000 } });
+  const corruptFile = path.join(dir, "2026-09-05.json");
+
+  const server = createHealthMcpServer(dir);
+  const client = new Client({ name: "corrupt-resource-test", version: "1" }, { capabilities: {} });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  // Genuinely missing date keeps InvalidParams / "No health data"
+  await assert.rejects(
+    client.readResource({ uri: "health://day/2026-09-01" }),
+    (error) => error.code === ErrorCode.InvalidParams && /No health data for 2026-09-01/.test(error.message),
+  );
+
+  // Listed corrupt day files fail with InternalError naming the corrupt file instead of pretending no data exists
+  for (const payload of ["{broken json", "", "null", "123", "[]"]) {
+    fs.writeFileSync(corruptFile, payload);
+    const { resources } = await client.listResources();
+    assert.ok(resources.some((item) => item.uri === "health://day/2026-09-05"));
+    await assert.rejects(
+      client.readResource({ uri: "health://day/2026-09-05" }),
+      (error) => error.code === ErrorCode.InternalError && /corrupt day record: 2026-09-05\.json/.test(error.message),
+    );
+  }
+});
+
+test("POST /api/health and POST /cycle classify storage errors as 500 with structured ingest_error logs and client errors as 400", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const ingestToken = "ingest-token-for-500-classification";
+  const logs = [];
+  t.mock.method(console, "log", (line) => {
+    try { logs.push(JSON.parse(line)); } catch { /* ignore non-JSON */ }
+  });
+
+  const app = createApp({ dataDir: dir, ingestToken });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const postJson = (reqPath, body) => fetch(`${base}${reqPath}`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${ingestToken}`, "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  // 1. Corrupt day file -> 500 + structured ingest_error with error_code: CORRUPT_DAY_FILE
+  fs.writeFileSync(path.join(dir, "2026-09-05.json"), "{broken json");
+  const corruptRes = await postJson("/api/health", { date: "2026-09-05", steps: { total: 100 } });
+  assert.equal(corruptRes.status, 500);
+  assert.ok(logs.some((e) => e.event === "ingest_error" && e.path === "/api/health" && e.error_code === "CORRUPT_DAY_FILE"));
+
+  // 2. Filesystem errors (EACCES / ENOSPC / EROFS) on POST /api/health and POST /cycle -> 500 + ingest_error
+  for (const code of ["EACCES", "ENOSPC", "EROFS"]) {
+    logs.length = 0;
+    const writeMock = t.mock.method(fs, "writeFileSync", () => {
+      const err = new Error(`${code}: simulated storage failure`);
+      err.code = code;
+      err.syscall = "open";
+      throw err;
+    });
+    const healthRes = await postJson("/api/health", { date: "2026-09-06", steps: { total: 100 } });
+    const cycleRes = await postJson("/cycle", { enabled: true, last_start: "2026-09-01", cycle_length_days: 28, cycle_period_days: 5 });
+    writeMock.mock.restore();
+
+    assert.equal(healthRes.status, 500);
+    assert.equal(cycleRes.status, 500);
+    assert.ok(logs.some((e) => e.event === "ingest_error" && e.path === "/api/health" && e.error_code === code));
+    assert.ok(logs.some((e) => e.event === "ingest_error" && e.path === "/cycle" && e.error_code === code));
+  }
+
+  // 3. Client input validation errors -> 400 and no ingest_error log
+  logs.length = 0;
+  const badHealth = await postJson("/api/health", { date: "2026-02-30", steps: { total: 100 } });
+  const badCycle = await postJson("/cycle", { enabled: "yes" });
+  assert.equal(badHealth.status, 400);
+  assert.equal(badCycle.status, 400);
+  assert.equal(logs.some((e) => e.event === "ingest_error"), false);
+});
+
+test("bearerMiddleware uses crypto.timingSafeEqual across HTTP routes for valid, equal-length and different-length tokens", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const ingestToken = "{{SECRET_04c7yfx3}}";
+  const readToken = "read-secret-token-abcdef1234";
+  const app = createApp({ dataDir: dir, ingestToken, readToken });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+
+  const request = (method, reqPath, headers = {}, body = null) => new Promise((resolve, reject) => {
+    const payload = body === null ? null : JSON.stringify(body);
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port,
+      method,
+      path: reqPath,
+      headers: {
+        ...(payload !== null ? { "content-type": "application/json", "content-length": Buffer.byteLength(payload) } : {}),
+        ...headers,
+      },
+    }, (res) => {
+      let raw = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => { raw += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body: raw }));
+    });
+    req.on("error", reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+
+  const timingSafeSpy = t.mock.method(crypto, "timingSafeEqual");
+
+  // Missing header returns 401 cleanly.
+  assert.equal((await request("GET", "/api/health")).status, 401);
+
+  // Wrong tokens (empty, shorter, same-length, longer) must all go through timingSafeEqual without throwing.
+  const callsBeforeWrong = timingSafeSpy.mock.callCount();
+  assert.equal((await request("GET", "/api/health", { authorization: "" })).status, 401);
+  assert.equal((await request("GET", "/api/health", { authorization: "Bearer short" })).status, 401);
+  assert.equal((await request("GET", "/api/health", { authorization: `Bearer ${readToken.slice(0, -1)}X` })).status, 401);
+  assert.equal((await request("GET", "/api/health", { authorization: `Bearer ${readToken}-extra-bytes` })).status, 401);
+  assert.equal(timingSafeSpy.mock.callCount() - callsBeforeWrong, 4);
+
+  // Valid read token succeeds on GET /api/health and passes auth on /mcp, while rejected on POST /api/health.
+  const callsBeforeValid = timingSafeSpy.mock.callCount();
+  assert.equal((await request("GET", "/api/health", { authorization: `Bearer ${readToken}` })).status, 200);
+  assert.equal((await request("DELETE", "/mcp", { authorization: `Bearer ${readToken}` })).status, 400);
+  assert.equal((await request("POST", "/api/health", { authorization: `Bearer ${readToken}` }, { date: "2026-09-06", steps: { total: 100 } })).status, 401);
+  assert.equal((await request("POST", "/api/health", { authorization: `Bearer ${ingestToken}` }, { date: "2026-09-06", steps: { total: 100 } })).status, 200);
+  assert.equal(timingSafeSpy.mock.callCount() - callsBeforeValid, 4);
+
+  // Empty readToken disables read auth while still enforcing ingest auth.
+  const openApp = createApp({ dataDir: dir, ingestToken, readToken: "" });
+  const openServer = await new Promise((resolve) => {
+    const s = openApp.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  t.after(() => new Promise((resolve) => openServer.close(resolve)));
+  const openPort = openServer.address().port;
+  const openRes = await new Promise((resolve, reject) => {
+    http.get({ hostname: "127.0.0.1", port: openPort, path: "/api/health" }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    }).on("error", reject);
+  });
+  assert.equal(openRes, 200);
+});
+
+test("default port 47831 is aligned across health-server.js, Dockerfile, docker-compose.yml, .env.example and README.md", () => {
+  const expectedPort = "47831";
+  const serverSrc = fs.readFileSync(path.join(__dirname, "health-server.js"), "utf8");
+  const dockerfile = fs.readFileSync(path.join(__dirname, "Dockerfile"), "utf8");
+  const compose = fs.readFileSync(path.join(__dirname, "docker-compose.yml"), "utf8");
+  const envExample = fs.readFileSync(path.join(__dirname, ".env.example"), "utf8");
+  const readme = fs.readFileSync(path.join(__dirname, "README.md"), "utf8");
+
+  assert.match(serverSrc, /DEFAULT_PORT\s*=\s*47831|HEALTH_MCP_PORT\s*\|\|\s*47831/);
+  assert.match(dockerfile, /^ENV\s+HEALTH_MCP_PORT=47831$/m);
+  assert.match(dockerfile, /^EXPOSE\s+47831$/m);
+  assert.match(compose, /^\s+HEALTH_MCP_PORT:\s*\$\{HEALTH_MCP_PORT:-47831\}$/m);
+  assert.match(compose, /127\.0\.0\.1:\$\{HEALTH_MCP_PORT:-47831\}:\$\{HEALTH_MCP_PORT:-47831\}/);
+  assert.equal(envExample.match(/^HEALTH_MCP_PORT=(\d+)/m)?.[1], expectedPort);
+  assert.equal(readme.match(/`HEALTH_MCP_PORT`\s*\|\s*[^|\n]*`(\d+)`/)?.[1], expectedPort);
+  assert.equal(readme.match(/curl\s+http:\/\/127\.0\.0\.1:(\d+)\/healthz/)?.[1], expectedPort);
+});
+
+test("deploy/health-mcp.service runs as a dedicated non-root user and group with hardening directives", () => {
+  const unit = fs.readFileSync(path.join(__dirname, "deploy", "health-mcp.service"), "utf8");
+  const user = unit.match(/^User=(.+)$/m)?.[1]?.trim();
+  const group = unit.match(/^Group=(.+)$/m)?.[1]?.trim();
+  assert.ok(user && user !== "root" && user !== "0", `unexpected User=${user}`);
+  assert.ok(group && group !== "root" && group !== "0", `unexpected Group=${group}`);
+  assert.match(unit, /^NoNewPrivileges=true$/m);
+  assert.match(unit, /^PrivateTmp=true$/m);
+  assert.match(unit, /^ProtectSystem=strict$/m);
+  assert.match(unit, /^ProtectHome=true$/m);
+  assert.match(unit, /^ReadWritePaths=\/var\/lib\/health-mcp$/m);
+});
+
+test("stdio mode (--stdio) serves MCP JSON-RPC on stdout without HEALTH_INGEST_TOKEN or log pollution", async (t) => {
+  const { spawn } = require("node:child_process");
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  mergeHealthData(dir, {
+    date: formatLocalDate(new Date()),
+    steps: { total: 4321 },
+  });
+
+  const env = { ...process.env };
+  delete env.HEALTH_INGEST_TOKEN;
+  delete env.HEALTH_MCP_ACCESS_TOKEN;
+
+  const child = spawn(process.execPath, [path.join(__dirname, "health-server.js"), "--stdio", "--data-dir", dir], {
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  t.after(() => {
+    if (!child.killed) child.kill("SIGTERM");
+  });
+
+  const responses = new Map();
+  let stdoutBuf = "";
+  let stderrText = "";
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => { stderrText += chunk; });
+
+  const waiters = new Map();
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdoutBuf += chunk;
+    let idx;
+    while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+      const line = stdoutBuf.slice(0, idx).trim();
+      stdoutBuf = stdoutBuf.slice(idx + 1);
+      if (!line) continue;
+      // Every stdout line MUST be valid JSON-RPC (no stray console.log output).
+      const msg = JSON.parse(line);
+      if (msg.id !== undefined) {
+        responses.set(msg.id, msg);
+        const resolve = waiters.get(msg.id);
+        if (resolve) {
+          waiters.delete(msg.id);
+          resolve(msg);
+        }
+      }
+    }
+  });
+
+  const waitForId = (id) => {
+    if (responses.has(id)) return Promise.resolve(responses.get(id));
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Timed out waiting for JSON-RPC id=${id}; stderr=${stderrText}`)), 3000);
+      waiters.set(id, (msg) => {
+        clearTimeout(timer);
+        resolve(msg);
+      });
+    });
+  };
+
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "stdio-test", version: "1.0.0" },
+    },
+  })}\n`);
+  const initRes = await waitForId(1);
+  assert.equal(initRes.result?.serverInfo?.name, "health");
+
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+  child.stdin.write(`${JSON.stringify({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "health_get_status", arguments: {} },
+  })}\n`);
+  const callRes = await waitForId(2);
+  const payload = JSON.parse(callRes.result.content[0].text);
+  assert.equal(payload.today_steps, 4321);
+  assert.match(stderrText, /stdio mode/);
+
+  child.stdin.end();
+  await new Promise((resolve) => child.once("exit", resolve));
+});
+
+test("parseCliArgs rejects missing/flag-like --data-dir and unknown flags, and stdio redirects log/info/debug to stderr", (t) => {
+  const { spawnSync } = require("node:child_process");
+  assert.deepEqual(parseCliArgs([]), { stdio: false, dataDir: null });
+  assert.deepEqual(parseCliArgs(["--stdio", "--data-dir", "/tmp/h"]), { stdio: true, dataDir: "/tmp/h" });
+  assert.deepEqual(parseCliArgs(["--data-dir=/tmp/h", "--stdio"]), { stdio: true, dataDir: "/tmp/h" });
+  assert.throws(() => parseCliArgs(["--data-dir", "--stdio"]), /requires a path/);
+  assert.throws(() => parseCliArgs(["--data-dir"]), /requires a path/);
+  assert.throws(() => parseCliArgs(["--data-dir="]), /requires a path/);
+  assert.throws(() => parseCliArgs(["--data-dir=--stdio"]), /requires a path/);
+  assert.throws(() => parseCliArgs(["--sdtio"]), /Unknown CLI argument: --sdtio/);
+  assert.throws(() => parseCliArgs(["extra"]), /Unknown CLI argument: extra/);
+
+  // 拼错 flag 时进程直接失败退出，不误启 HTTP 服务。
+  const badFlag = spawnSync(process.execPath, [path.join(__dirname, "health-server.js"), "--sdtio"], { encoding: "utf8" });
+  assert.notEqual(badFlag.status, 0);
+  assert.match(badFlag.stderr, /Unknown CLI argument: --sdtio/);
+
+  // startStdioServer 将 console.log / console.info / console.debug 全部转发到 stderr，stdout 保持洁净。
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const probe = `
+    const { startStdioServer } = require(${JSON.stringify(path.join(__dirname, "health-server.js"))});
+    startStdioServer(${JSON.stringify(dir)}).then(async ({ server, transport }) => {
+      console.log("log_probe");
+      console.info("info_probe");
+      console.debug("debug_probe");
+      await transport.close();
+      await server.close();
+    });
+  `;
+  const run = spawnSync(process.execPath, ["-e", probe], { input: "", encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.equal(run.stdout, "");
+  assert.match(run.stderr, /log_probe/);
+  assert.match(run.stderr, /info_probe/);
+  assert.match(run.stderr, /debug_probe/);
+});
+
+test("hourlyHeartRateSummaries 复用模块级格式化器并按 15 分钟桶增量归并", (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  const baseMs = Date.parse("2026-09-06T00:00:00+08:00");
+  // 午夜 00:00-00:59 跨越 4 个 15 分钟桶（min=48 在第 1 桶、max=132 在第 4 桶，样本数不等以检验加权均值为按总和算）
+  const midnightSamples = [
+    ...Array.from({ length: 10 }, (_, i) => ({ timestamp: new Date(baseMs + i * 60000).toISOString(), bpm: i === 0 ? 48 : 60 })),
+    ...Array.from({ length: 20 }, (_, i) => ({ timestamp: new Date(baseMs + (15 + i * 0.5) * 60000).toISOString(), bpm: 70 })),
+    ...Array.from({ length: 15 }, (_, i) => ({ timestamp: new Date(baseMs + (30 + i) * 60000).toISOString(), bpm: 80 })),
+    ...Array.from({ length: 5 }, (_, i) => ({ timestamp: new Date(baseMs + (45 + i) * 60000).toISOString(), bpm: i === 4 ? 132 : 90 })),
+  ];
+  // 08:00-08:14 单一 15 分钟桶 15 条样本；23:45-23:59 单一 15 分钟桶 15 条样本
+  const morningSamples = Array.from({ length: 15 }, (_, i) => ({
+    timestamp: new Date(baseMs + (8 * 60 + i) * 60000).toISOString(),
+    bpm: 75 + i,
+  }));
+  const lateSamples = Array.from({ length: 15 }, (_, i) => ({
+    timestamp: new Date(baseMs + (23 * 60 + 45 + i) * 60000).toISOString(),
+    bpm: 62 + (i % 5),
+  }));
+  mergeHealthData(dir, { date: "2026-09-06", heart_rate: [...midnightSamples, ...morningSamples, ...lateSamples] });
+
+  const OrigDTF = Intl.DateTimeFormat;
+  const origFormatToParts = OrigDTF.prototype.formatToParts;
+  let dtfConstructs = 0;
+  let formatToPartsCalls = 0;
+  function SpyDTF(...args) {
+    dtfConstructs += 1;
+    return new OrigDTF(...args);
+  }
+  SpyDTF.prototype = OrigDTF.prototype;
+  SpyDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf;
+  Intl.DateTimeFormat = SpyDTF;
+  OrigDTF.prototype.formatToParts = function spyFormatToParts(...args) {
+    formatToPartsCalls += 1;
+    return origFormatToParts.apply(this, args);
+  };
+  let result;
+  try {
+    result = readHealthToolResult(dir, { data_type: "heart_rate", heart_rate_detail: "hourly", days: 1 });
+  } finally {
+    Intl.DateTimeFormat = OrigDTF;
+    OrigDTF.prototype.formatToParts = origFormatToParts;
+  }
+
+  assert.equal(dtfConstructs, 0, "不得在样本循环内新建 Intl.DateTimeFormat");
+  assert.ok(formatToPartsCalls <= 6, `formatToParts 应仅按 15 分钟桶调用（<= 6），实际 ${formatToPartsCalls}`);
+  const expectedMidnightSum = 48 + 9 * 60 + 20 * 70 + 15 * 80 + 4 * 90 + 132;
+  assert.deepEqual(result.hourly_summaries, [
+    { hour: "2026-09-06 00:00", hr_max: 132, hr_min: 48, hr_avg: Math.round(expectedMidnightSum / 50), sample_count: 50 },
+    { hour: "2026-09-06 08:00", hr_max: 89, hr_min: 75, hr_avg: 82, sample_count: 15 },
+    { hour: "2026-09-06 23:00", hr_max: 66, hr_min: 62, hr_avg: 64, sample_count: 15 },
+  ]);
+});
+
+test("body_battery 全史计算只读取一次 sleep.json，且保留热更新与 extractBodyBatterySamples 透传/默认兼容", (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  const baseMs = Date.parse("2026-09-02T00:00:00+08:00");
+  for (let d = 0; d < 5; d += 1) {
+    const dayStart = baseMs + d * 86400000;
+    const date = formatLocalDate(new Date(dayStart));
+    const sleepStart = new Date(dayStart).toISOString();
+    const sleepEnd = new Date(dayStart + 360 * 60000).toISOString();
+    const contStart = new Date(dayStart + 420 * 60000).toISOString();
+    const contEnd = new Date(dayStart + 480 * 60000).toISOString();
+    mergeHealthData(dir, {
+      date,
+      heart_rate: Array.from({ length: 48 }, (_, i) => ({ timestamp: new Date(dayStart + i * 30 * 60000).toISOString(), value: 58 })),
+      stress: Array.from({ length: 48 }, (_, i) => ({ timestamp: new Date(dayStart + i * 30 * 60000).toISOString(), value: 25 })),
+      resting_heart_rate: [{ timestamp: sleepEnd, value: 52 }],
+      sleep: [
+        { session_start_time: sleepStart, session_end_time: sleepEnd, duration_seconds: 21600, stages: [{ stage: "light", start_time: sleepStart, end_time: sleepEnd, duration_seconds: 21600 }] },
+        { session_start_time: contStart, session_end_time: contEnd, duration_seconds: 3600, stages: [{ stage: "nap", start_time: contStart, end_time: contEnd, duration_seconds: 3600 }] },
+      ],
+    });
+  }
+
+  const sleepJsonPath = path.join(__dirname, "sleep.json");
+  const defaultParams = readJson("sleep.json");
+  let sleepJsonOverride = null;
+  let sleepReadCount = 0;
+  const origReadFileSync = fs.readFileSync;
+  const configRead = mock.method(fs, "readFileSync", (file, ...args) => {
+    if (file === sleepJsonPath) {
+      sleepReadCount += 1;
+      if (sleepJsonOverride !== null) return JSON.stringify(sleepJsonOverride);
+    }
+    return origReadFileSync.call(fs, file, ...args);
+  });
+  try {
+    const first = readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery;
+    assert.equal(sleepReadCount, 1, `5 天 body_battery 应只读 1 次 sleep.json，实际 ${sleepReadCount}`);
+
+    // 热更新：缩紧 continuation_max_gap_minutes 让 60 分钟后的补觉退回小睡，下次调用立即生效
+    sleepJsonOverride = { ...defaultParams, continuation_max_gap_minutes: 30 };
+    const second = readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery;
+    assert.equal(sleepReadCount, 2, "热更新后再次调用 body_battery 应重新读 1 次 sleep.json");
+    assert.ok(second.contributions.sleep_recovery.minutes < first.contributions.sleep_recovery.minutes, "修改 sleep.json 后补觉不再按主睡眠充电");
+
+    // extractBodyBatterySamples 兼容无第二参（默认读盘）与显式透传（不读盘）
+    const dayRecord = JSON.parse(origReadFileSync.call(fs, path.join(dir, "2026-09-06.json"), "utf8"));
+    const readsBefore = sleepReadCount;
+    assert.deepEqual(
+      extractBodyBatterySamples(dayRecord, { ...defaultParams, continuation_max_gap_minutes: 90 }).sleeps.map((s) => s.nap),
+      [false, false],
+    );
+    assert.equal(sleepReadCount, readsBefore, "显式透传 sleepParams 时不应再读 sleep.json");
+    assert.deepEqual(
+      extractBodyBatterySamples(dayRecord).sleeps.map((s) => s.nap),
+      [false, true],
+      "不传 sleepParams 时应回退 readSleepParams() 读取当前配置",
+    );
+    assert.equal(sleepReadCount, readsBefore + 1);
+  } finally {
+    configRead.mock.restore();
+  }
+});
+
+test("bodyBatteryFeed.pump 仅在拉取新文件时 splice，且流式结果与全量 walkBodyBattery 一致", (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  const baseMs = Date.parse("2026-09-02T00:00:00+08:00");
+  const allHr = []; const allStress = []; const allSteps = []; const allSleeps = [];
+  const restingByDate = new Map();
+  for (let d = 0; d < 5; d += 1) {
+    const dayStart = baseMs + d * 86400000;
+    const date = formatLocalDate(new Date(dayStart));
+    // 每天 360 条心率、144 条压力、48 条步数，保证循环内步数远大于文件数
+    const hr = Array.from({ length: 360 }, (_, i) => ({ timestamp: new Date(dayStart + i * 4 * 60000).toISOString(), value: i < 105 ? 54 : 68 + (i % 15) }));
+    const stress = Array.from({ length: 144 }, (_, i) => ({ timestamp: new Date(dayStart + i * 10 * 60000).toISOString(), value: i < 42 ? 18 : 30 + (i % 35) }));
+    const steps = Array.from({ length: 48 }, (_, i) => ({ timestamp: new Date(dayStart + (480 + i * 15) * 60000).toISOString(), value: 120 }));
+    // 包含跨午夜夜睡（前一天 23:30 入睡到当天 06:30 醒来）以覆盖 wakingDate 拉取路径
+    const sleepStart = new Date(dayStart - 30 * 60000).toISOString();
+    const sleepMid = new Date(dayStart + 180 * 60000).toISOString();
+    const sleepEnd = new Date(dayStart + 390 * 60000).toISOString();
+    mergeHealthData(dir, {
+      date,
+      heart_rate: hr,
+      stress,
+      steps,
+      resting_heart_rate: [{ timestamp: sleepEnd, value: 52 + (d % 3) }],
+      sleep: [{
+        session_start_time: sleepStart,
+        session_end_time: sleepEnd,
+        duration_seconds: 25200,
+        stages: [
+          { stage: "deep", start_time: sleepStart, end_time: sleepMid, duration_seconds: 12600 },
+          { stage: "light", start_time: sleepMid, end_time: sleepEnd, duration_seconds: 12600 },
+        ],
+      }],
+    });
+    const extracted = extractBodyBatterySamples(JSON.parse(fs.readFileSync(path.join(dir, `${date}.json`), "utf8")));
+    allHr.push(...extracted.heartRate);
+    allStress.push(...extracted.stress);
+    allSteps.push(...extracted.steps);
+    allSleeps.push(...extracted.sleeps);
+    restingByDate.set(date, extracted.resting);
+  }
+
+  const origSplice = Array.prototype.splice;
+  let spliceCalls = 0;
+  Array.prototype.splice = function spySplice(...args) {
+    spliceCalls += 1;
+    return origSplice.apply(this, args);
+  };
+  let streamed;
+  try {
+    streamed = readDailyToolResult(dir, { days: 3, include: ["body_battery"] }).body_battery;
+  } finally {
+    Array.prototype.splice = origSplice;
+  }
+
+  // 5 个文件，每次真正 pullFile 前最多对 6 个缓冲各 splice 一次
+  assert.ok(spliceCalls <= 5 * 6, `pump 不应在无需拉取的步骤 splice（期望 <= 30，实际 ${spliceCalls}）`);
+
+  allHr.sort((a, b) => a[0] - b[0]);
+  allStress.sort((a, b) => a[0] - b[0]);
+  allSteps.sort((a, b) => a[0] - b[0]);
+  allSleeps.sort((a, b) => a.start - b.start);
+  const fullWalk = walkBodyBattery({
+    heartRate: allHr,
+    workoutHeartRate: [],
+    heartRateCoverage: [],
+    stress: allStress,
+    steps: allSteps,
+    sleeps: allSleeps,
+    restingByDate,
+    fromDate: "2026-09-04",
+  }, BB_PARAMS);
+  assert.equal(streamed.level, Math.round(fullWalk.level));
+  assert.equal(streamed.daily.length, fullWalk.days.length);
+  for (let i = 0; i < fullWalk.days.length; i += 1) {
+    assert.equal(streamed.daily[i].date, fullWalk.days[i].date);
+    assert.equal(streamed.daily[i].max, Math.round(fullWalk.days[i].max));
+    assert.equal(streamed.daily[i].min, Math.round(fullWalk.days[i].min));
+    assert.equal(streamed.daily[i].charged, Math.round(fullWalk.days[i].charged));
+    assert.equal(streamed.daily[i].drained, Math.round(fullWalk.days[i].drained));
+  }
+  assert.equal(streamed.curve.length, fullWalk.curve.length);
+});
+
+test("body_battery 与 training_load 缓存命中零日文件读盘，且午夜检查点续算与全量冷算逐字段一致", (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // 冻结在 2026-09-10 20:00+08:00，构造 10 天历史（09-01 .. 09-10）
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-09-10T20:00:00+08:00") });
+  const baseMs = Date.parse("2026-09-01T00:00:00+08:00");
+
+  const seedDay = (d, extra = {}) => {
+    const dayStart = baseMs + d * 86400000;
+    const date = formatLocalDate(new Date(dayStart));
+    const sleepStart = new Date(dayStart - 30 * 60000).toISOString();
+    const sleepMid = new Date(dayStart + 180 * 60000).toISOString();
+    const sleepEnd = new Date(dayStart + 390 * 60000).toISOString();
+    mergeHealthData(dir, {
+      date,
+      heart_rate: Array.from({ length: 72 }, (_, i) => ({
+        timestamp: new Date(dayStart + i * 20 * 60000).toISOString(),
+        value: i < 20 ? 54 : 66 + ((d + i) % 14),
+      })),
+      stress: Array.from({ length: 72 }, (_, i) => ({
+        timestamp: new Date(dayStart + i * 20 * 60000).toISOString(),
+        value: i < 20 ? 18 : 28 + ((d * 3 + i) % 45),
+      })),
+      steps: Array.from({ length: 24 }, (_, i) => ({
+        timestamp: new Date(dayStart + (480 + i * 30) * 60000).toISOString(),
+        value: 150,
+      })),
+      resting_heart_rate: [{ timestamp: sleepEnd, value: 50 + (d % 4) }],
+      sleep: [{
+        session_start_time: sleepStart,
+        session_end_time: sleepEnd,
+        duration_seconds: 25200,
+        stages: [
+          { stage: "deep", start_time: sleepStart, end_time: sleepMid, duration_seconds: 12600 },
+          { stage: "light", start_time: sleepMid, end_time: sleepEnd, duration_seconds: 12600 },
+        ],
+      }],
+      ...extra,
+    });
+  };
+
+  for (let d = 0; d < 10; d += 1) {
+    // 09-08（d=7）注入跨 09-09 午夜的运动恢复心率与覆盖区间，验证检查点跨午夜补读不丢失
+    if (d === 7) {
+      const d7Start = baseMs + d * 86400000;
+      seedDay(d, {
+        heart_rate_coverage: [{
+          timestamp: new Date(d7Start + 23 * 3600000 + 50 * 60000).toISOString(),
+          end_time: new Date(d7Start + 24 * 3600000 + 25 * 60000).toISOString(),
+          status: "observed",
+        }],
+        workouts: [{
+          timestamp: new Date(d7Start + 23 * 3600000 + 30 * 60000).toISOString(),
+          end_time: new Date(d7Start + 23 * 3600000 + 55 * 60000).toISOString(),
+          duration_seconds: 1500,
+          activity: "running",
+          avg_heart_rate: 152,
+          workout_load: 42,
+          heart_rate: [
+            { timestamp: new Date(d7Start + 23 * 3600000 + 40 * 60000).toISOString(), value: 155 },
+            { timestamp: new Date(d7Start + 24 * 3600000 + 5 * 60000).toISOString(), value: 118 },
+          ],
+        }],
+      });
+    } else if (d % 3 === 0) {
+      const dayStart = baseMs + d * 86400000;
+      seedDay(d, {
+        workouts: [{
+          timestamp: new Date(dayStart + 10 * 3600000).toISOString(),
+          end_time: new Date(dayStart + 10 * 3600000 + 1800000).toISOString(),
+          duration_seconds: 1800,
+          activity: "running",
+          avg_heart_rate: 145,
+          workout_load: 35,
+        }],
+      });
+    } else {
+      seedDay(d);
+    }
+  }
+
+  // 把当前目录完整镜像到一个从未访问过的临时目录做冷算基准对照
+  const freshMirror = (fn) => {
+    const mirror = tmpDataDir();
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        fs.copyFileSync(path.join(dir, name), path.join(mirror, name));
+      }
+      return fn(mirror);
+    } finally {
+      fs.rmSync(mirror, { recursive: true, force: true });
+    }
+  };
+  const freshBodyBattery = (days) => freshMirror((mirror) => readDailyToolResult(mirror, { days, include: ["body_battery"] }).body_battery);
+  const freshTrainingLoad = (args) => freshMirror((mirror) => readHealthToolResult(mirror, { data_type: "training_load", ...args }).training_load);
+
+  const countDayReads = (fn) => {
+    const orig = fs.readFileSync;
+    let dayReads = 0;
+    const spy = mock.method(fs, "readFileSync", (file, ...rest) => {
+      if (typeof file === "string" && file.startsWith(dir) && /\d{4}-\d{2}-\d{2}\.json$/.test(file)) {
+        dayReads += 1;
+      }
+      return orig.call(fs, file, ...rest);
+    });
+    try {
+      return { value: fn(), dayReads };
+    } finally {
+      spy.mock.restore();
+    }
+  };
+
+  // 1) 首次冷算 + 命中全结果缓存（0 次日文件读盘）+ 返回值深拷贝防调用方污染
+  const bbCold = bodyBattery(dir, 3);
+  bbCold.level = -999;
+  const bbHit = countDayReads(() => bodyBattery(dir, 3));
+  assert.equal(bbHit.dayReads, 0, "数据与配置未变时 bodyBattery 应直接命中全结果缓存（0 次日文件读盘）");
+  assert.notEqual(bbHit.value.level, -999, "返回副本不应与缓存共享可变引用");
+  assert.deepEqual(bbHit.value, freshBodyBattery(3));
+
+  // 同目录不同 days 窗口命中午夜检查点：days=1 只读今天 1 个文件
+  const bbOneDay = countDayReads(() => bodyBattery(dir, 1));
+  assert.equal(bbOneDay.dayReads, 1, `days=1 从午夜检查点续算应只读今日 1 个文件，实际 ${bbOneDay.dayReads}`);
+  assert.deepEqual(bbOneDay.value, freshBodyBattery(1));
+
+  // 2) 今日（09-10）增量上传：消灭双扫 + 从午夜检查点 O(1 天) 续算，且覆盖 09-08 跨 09-09 午夜样本
+  const todayStart = baseMs + 9 * 86400000;
+  mergeHealthData(dir, {
+    date: "2026-09-10",
+    heart_rate: [{ timestamp: new Date(todayStart + 19 * 3600000).toISOString(), value: 148 }],
+    stress: [{ timestamp: new Date(todayStart + 19 * 3600000 + 30 * 60000).toISOString(), value: 82 }],
+  });
+  const bbTodayUpdated = countDayReads(() => bodyBattery(dir, 1));
+  // scan 只重读 09-10（1 次），feed 从 09-09 午夜续算读 09-08（跨午夜）+ 09-09 + 09-10（3 次）= 4 次，远小于 10×2=20 次
+  assert.equal(bbTodayUpdated.dayReads, 4, `今日增量上传后应走标量缓存 + 午夜检查点续算（4 次读盘），实际 ${bbTodayUpdated.dayReads}`);
+  assert.deepEqual(bbTodayUpdated.value, freshBodyBattery(1));
+
+  // 3) 历史日补传（09-04）：自动回退到 09-03 午夜检查点向后重算，跳过 09-01/09-02，且与全量冷算完全一致
+  const d3Start = baseMs + 3 * 86400000;
+  mergeHealthData(dir, {
+    date: "2026-09-04",
+    heart_rate: [{ timestamp: new Date(d3Start + 14 * 3600000).toISOString(), value: 165 }],
+  });
+  const bbBackfill = countDayReads(() => bodyBattery(dir, 3));
+  // scan 只重读 09-04（1 次），feed 从 09-03 午夜续算读 09-03..09-10（8 次）= 9 次，远小于全史双扫 20 次
+  assert.equal(bbBackfill.dayReads, 9, `历史补传应只重读变更日标量并从该日前午夜续算（9 次），实际 ${bbBackfill.dayReads}`);
+  assert.deepEqual(bbBackfill.value, freshBodyBattery(3));
+
+  // 4) 配置文件内容哈希失效（body-battery.json / heart-rate.json，包括非整除午夜的 curve_interval_minutes=7）
+  const bbParamsPath = path.join(__dirname, "body-battery.json");
+  const hrParamsPath = path.join(__dirname, "heart-rate.json");
+  const tlParamsPath = path.join(__dirname, "training-load.json");
+  const origReadFileSync = fs.readFileSync;
+  let bbParamsOverride = null;
+  let hrParamsOverride = null;
+  let tlParamsOverride = null;
+  let cfgDayReads = 0;
+  const cfgMock = mock.method(fs, "readFileSync", (file, ...rest) => {
+    if (file === bbParamsPath && bbParamsOverride !== null) return JSON.stringify(bbParamsOverride);
+    if (file === hrParamsPath && hrParamsOverride !== null) return JSON.stringify(hrParamsOverride);
+    if (file === tlParamsPath && tlParamsOverride !== null) return JSON.stringify(tlParamsOverride);
+    if (typeof file === "string" && file.startsWith(dir) && /\d{4}-\d{2}-\d{2}\.json$/.test(file)) cfgDayReads += 1;
+    return origReadFileSync.call(fs, file, ...rest);
+  });
+  try {
+    bbParamsOverride = { ...readJson("body-battery.json"), curve_interval_minutes: 7 };
+    const bbCustomCurve = bodyBattery(dir, 3);
+    assert.deepEqual(bbCustomCurve, freshBodyBattery(3));
+    // 非整除午夜曲线间隔下再做一次今日更新，验证 checkpoint 的 intervalEstimated / midnightCurvePoint 精确一致
+    mergeHealthData(dir, {
+      date: "2026-09-10",
+      heart_rate: [{ timestamp: new Date(todayStart + 19 * 3600000 + 45 * 60000).toISOString(), value: 64 }],
+    });
+    const bbCustomAfter = bodyBattery(dir, 2);
+    assert.deepEqual(bbCustomAfter, freshBodyBattery(2));
+
+    // heart-rate.json 热更新同时失效 body_battery 与 training_load
+    hrParamsOverride = { max_heart_rate: 175 };
+    const bbNewMaxHr = bodyBattery(dir, 3);
+    assert.equal(bbNewMaxHr.max_heart_rate_setting, 175);
+    assert.deepEqual(bbNewMaxHr, freshBodyBattery(3));
+
+    // 5) training_load 缓存命中（跨 method/days/detail 零日文件读盘）+ 配置/数据变更立即失效
+    const tlCold = trainingLoad(dir, 7);
+    assert.equal(tlCold.metadata.parameters.max_heart_rate, 175);
+    const readsBeforeTlHit = cfgDayReads;
+    const tlHit = trainingLoad(dir, 3, {
+      method: "device_load",
+      activity: "running",
+      training_load_detail: "workouts",
+    });
+    assert.equal(cfgDayReads - readsBeforeTlHit, 0, "trainingLoad 缓存命中时跨不同视图参数应 0 次读盘");
+    assert.deepEqual(tlHit, freshTrainingLoad({
+      days: 3,
+      method: "device_load",
+      activity: "running",
+      training_load_detail: "workouts",
+    }));
+
+    tlParamsOverride = { ...readJson("training-load.json"), atl_time_constant_days: 5 };
+    const tlRecomputed = trainingLoad(dir, 7);
+    assert.equal(tlRecomputed.metadata.parameters.atl_time_constant_days, 5);
+    assert.notEqual(tlRecomputed.summary.atl, tlCold.summary.atl);
+  } finally {
+    cfgMock.mock.restore();
+  }
+});
+
+test("readHealthRecords 与 bodyBattery 按 HEALTH_TZ 倒推日历天（不受系统本地时区与夏令时影响），且已移除死代码 buildSummaryText", (t) => {
+  const { execFileSync } = require("node:child_process");
+  const serverExports = require("./health-server");
+  assert.equal(Object.hasOwn(serverExports, "buildSummaryText"), false);
+
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const date of ["2026-03-06", "2026-03-07", "2026-03-08", "2026-10-31", "2026-11-01", "2026-11-02"]) {
+    mergeHealthData(dir, { date, steps: { total: 100 } });
+  }
+  const probe = `
+    const { readHealthRecords } = require(${JSON.stringify(path.join(__dirname, "health-server.js"))});
+    const fallBack = readHealthRecords(${JSON.stringify(dir)}, 3, "all", new Date("2026-11-02T00:30:00+08:00")).map((r) => r.date);
+    const springForward = readHealthRecords(${JSON.stringify(dir)}, 3, "all", new Date("2026-03-08T23:30:00+08:00")).map((r) => r.date);
+    process.stdout.write(JSON.stringify({ fallBack, springForward }));
+  `;
+  const out = JSON.parse(execFileSync(process.execPath, ["-e", probe], {
+    env: { ...process.env, TZ: "America/New_York", HEALTH_TZ: "Asia/Shanghai" },
+    encoding: "utf8",
+  }));
+  assert.deepEqual(out.fallBack, ["2026-11-02", "2026-11-01", "2026-10-31"]);
+  assert.deepEqual(out.springForward, ["2026-03-08", "2026-03-07", "2026-03-06"]);
 });
