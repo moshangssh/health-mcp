@@ -4,6 +4,7 @@ services:
     env_file: .env
     environment:
       HEALTH_DATA_DIR: /data
+      HEALTH_MCP_PORT: ${HEALTH_MCP_PORT:-47831}
     volumes:
       - ./data:/data
       # 身体电量参数，每次读取时重新加载，改完不用重启
@@ -20,5 +21,5 @@ services:
       - ./intraday.json:/app/intraday.json:ro
     # 只绑宿主机回环，公网入口交给 Caddy/Nginx/Tunnel
     ports:
-      - "127.0.0.1:${HEALTH_MCP_PORT}:${HEALTH_MCP_PORT}"
+      - "127.0.0.1:${HEALTH_MCP_PORT:-47831}:${HEALTH_MCP_PORT:-47831}"
     restart: unless-stopped

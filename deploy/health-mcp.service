@@ -1,3 +1,8 @@
+# 首次部署前创建专用非特权系统用户并授权数据目录与配置文件：
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin health-mcp
+#   sudo install -d -o health-mcp -g health-mcp -m 0750 /var/lib/health-mcp
+#   sudo chown root:health-mcp /etc/health-mcp.env && sudo chmod 0640 /etc/health-mcp.env
+
 [Unit]
 Description=Self-hosted health data MCP server
 After=network-online.target
@@ -5,7 +10,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+User=health-mcp
+Group=health-mcp
 WorkingDirectory=/opt/health-mcp
 EnvironmentFile=/etc/health-mcp.env
 ExecStart=/usr/bin/node /opt/health-mcp/health-server.js
