@@ -4,6 +4,7 @@ services:
     env_file: .env
     environment:
       HEALTH_DATA_DIR: /data
+      HEALTH_MCP_HOST: 0.0.0.0
       HEALTH_MCP_PORT: ${HEALTH_MCP_PORT:-47831}
     volumes:
       - ./data:/data

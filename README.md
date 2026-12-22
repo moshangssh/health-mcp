@@ -34,7 +34,7 @@ openssl rand -hex 24   # → HEALTH_MCP_ACCESS_TOKEN（读取）
 | `HEALTH_DATA_DIR` | 数据落盘目录，默认 `/var/lib/health-mcp` |
 | `HEALTH_MCP_PUBLIC_URLS` | 可选。对外域名白名单，多个逗号分隔；留空则不校验 Host |
 | `HEALTH_MCP_PORT` | 监听端口，默认 `47831` |
-| `HEALTH_MCP_HOST` | 监听地址，默认 `127.0.0.1`（只回环，公网由反代 / Tunnel 转入）|
+| `HEALTH_MCP_HOST` | 监听地址，默认 `127.0.0.1`（只回环，公网由反代 / Tunnel 转入）；[`docker-compose.yml`](docker-compose.yml) 在容器内显式设为 `0.0.0.0`（防 `.env` 沿用 `127.0.0.1` 导致端口映射不通），对外仍由宿主机 `ports` 仅绑 `127.0.0.1` |
 | `HEALTH_TZ` | 按天落盘、睡眠按「醒来日期」归属、时间显示所用的时区，默认 `Asia/Shanghai` |
 
 ## 运行
@@ -63,6 +63,8 @@ sudo useradd --system --no-create-home --shell /usr/sbin/nologin health-mcp
 sudo install -d -o health-mcp -g health-mcp -m 0750 /var/lib/health-mcp
 sudo chown root:health-mcp /etc/health-mcp.env && sudo chmod 0640 /etc/health-mcp.env
 ```
+
+也可用 [`docker-compose.yml`](docker-compose.yml) 容器运行（容器内固定 `HEALTH_MCP_HOST=0.0.0.0`、宿主机端口仅绑 `127.0.0.1`，根目录 6 个参数 JSON 以 `:ro` 只读卷挂载；宿主机更新单文件参数或升级镜像后建议用 `docker compose up -d --build --force-recreate` 规避单文件 bind mount 旧 inode 残留）。
 
 公网入口用 Caddy / Nginx 反代，或 Cloudflare Tunnel。**必须走 HTTPS**——token 和健康数据都在明文 body 里。
 
