@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node health-server.js",
     "start:stdio": "node health-server.js --stdio",
-    "check": "node --check health-server.js && node --check training-load.js && node --check shared/http-runtime.js && node --check lib/common.js && node --check lib/sleep.js && node --check lib/storage.js && node --check lib/timeseries.js && node --check lib/body-battery.js && node --check lib/training-load.js && node --check lib/queries.js && node --check lib/mcp.js",
+    "check": "node --check health-server.js && node --check training-load.js && node --check shared/http-runtime.js && node --check lib/common.js && node --check lib/sleep.js && node --check lib/storage.js && node --check lib/timeseries.js && node --check lib/body-battery.js && node --check lib/training-load.js && node --check lib/queries.js && node --check lib/mcp.js && node --check lib/body-battery-math.js",
     "test": "node --test"
   },
   "dependencies": {
