@@ -687,6 +687,79 @@ test("sleep summaries select the night report while keeping the later nap in det
     { ...unscoredNight, timestamp: unscoredNight.fall_asleep_time }, "a report anchored on falling asleep still matches its session");
 });
 
+test("a contained Huawei report cannot replace the full night at the same wake time", async (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const date = "2026-09-06";
+  const at = (hm) => date + "T" + hm + ":00+08:00";
+  const start = "2026-09-05T23:30:00+08:00";
+  const full = { timestamp: at("07:30"), fall_asleep_time: start, wakeup_time: at("07:30"), sleep_score: 88, deep_part: 73, avg_hrv: 64 };
+  const part = { timestamp: at("04:00"), fall_asleep_time: at("02:00"), wakeup_time: at("04:00"), sleep_score: 42, deep_part: 33, rdi: 7 };
+  const nap = { timestamp: at("13:30"), fall_asleep_time: at("13:00"), wakeup_time: at("13:30") };
+  const sleep = [{
+    session_start_time: start, session_end_time: full.wakeup_time, duration_seconds: 470 * 60,
+    stages: [
+      { stage: "deep", start_time: start, end_time: at("01:00"), duration_seconds: 90 * 60 },
+      { stage: "light", start_time: at("01:00"), end_time: at("06:00"), duration_seconds: 300 * 60 },
+      { stage: "awake", start_time: at("06:00"), end_time: at("06:10"), duration_seconds: 10 * 60 },
+      { stage: "rem", start_time: at("06:10"), end_time: at("07:30"), duration_seconds: 80 * 60 },
+    ],
+  }, morningSleepSpan("13:00:00", "13:30:00", "nap")];
+  mergeHealthData(dir, { date, sleep, sleep_stats: [part, full, nap] });
+  const { client, server } = await connectHealthMcp(dir);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  const call = async (name, args) => JSON.parse((await client.callTool({ name, arguments: args })).content[0].text);
+  assert.deepEqual((await call("health_get_status", {})).sleep_stats, full);
+  assert.deepEqual((await call("health_get_sleep", { days: 1 })).recent_sleep_stats_list, [nap, full, part]);
+
+  // The phone sorts equal wake timestamps in falling-asleep order, sending the shorter row last.
+  const sameWake = { ...part, timestamp: full.timestamp, wakeup_time: full.wakeup_time };
+  mergeHealthData(dir, { date, sleep_stats: [full, sameWake, nap] });
+  const status = await call("health_get_status", {});
+  assert.equal(status.sleep_score, 88);
+  assert.deepEqual(status.sleep_stats, full);
+  const [summary] = (await call("health_get_daily", { days: 1 })).summaries;
+  assert.equal(summary.date, date);
+  assert.deepEqual(summary.sleep_stats, full);
+  const { main_sleep_min, nap_min, duration_min, deep_min, light_min, rem_min, awake_min } = summary.sleep;
+  assert.deepEqual([main_sleep_min, nap_min, duration_min], [470, 30, 500]);
+  assert.deepEqual([deep_min, light_min, rem_min, awake_min], [90, 300, 80, 10]);
+  const detail = await call("health_get_sleep", { days: 1 });
+  assert.deepEqual(detail.recent_sleep_list.map((s) => [s.type, s.total_minutes]), [["nap", 30], ["sleep", 470]]);
+  assert.deepEqual(detail.recent_sleep_stats_list, [nap, full, sameWake]);
+  const raw = await call("health_get_timeseries", { days: 1, resolution: "raw", metrics: ["sleep_stats"] });
+  assert.deepEqual(raw.timeseries[0].sleep_stats, [full, sameWake, nap]);
+
+  // A break can split the stage stream while the watch still reports the whole night.
+  const split = [{ start, end: at("01:30") }, { start: at("02:00"), end: at("07:30") }];
+  assert.deepEqual(dailySummary({ date, sleep_sessions: split, sleep_stats: [full, sameWake] }).sleep_stats, full);
+});
+
+test("late Huawei reports use rising time for coverage and keep partial overlaps on replay", (t) => {
+  freezeClock(t);
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true }));
+  const date = "2026-09-06";
+  const end = "2026-09-06T07:30:00+08:00";
+  const full = { timestamp: end, fall_asleep_time: "2026-09-05T23:30:00+08:00", rising_time: end, sleep_score: 88 };
+  const part = { timestamp: end, fall_asleep_time: "2026-09-06T02:00:00+08:00", wakeup_time: end, sleep_score: 42 };
+  const overlap = { timestamp: "2026-09-06T00:30:00+08:00", fall_asleep_time: "2026-09-05T23:00:00+08:00" };
+  const open = { timestamp: "2026-09-06T03:00:00+08:00", fall_asleep_time: "2026-09-06T03:00:00+08:00" };
+  mergeHealthData(dir, { date, sleep_stats: [part, overlap, open] });
+  assert.equal(dailySummary(readDay(dir, date)).sleep_score, 42);
+  for (const sleep_stats of [[full], [full, part], [part, full], [part]]) {
+    const record = mergeHealthData(dir, { date, sleep_stats });
+    assert.deepEqual(dailySummary(record).sleep_stats, full);
+    assert.deepEqual(readDay(dir, date).sleep_stats, [overlap, open, full, part]);
+  }
+  const unscored = { timestamp: end, fall_asleep_time: full.fall_asleep_time, rising_time: end };
+  assert.deepEqual(dailySummary({ date, sleep_stats: [part, unscored] }).sleep_stats, unscored);
+});
+
 test("historical sleep report reads collapse versions and omit physiological placeholder zeroes without rewriting data", (t) => {
   freezeClock(t);
   const dir = tmpDataDir();
