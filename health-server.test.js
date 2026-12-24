@@ -9,7 +9,7 @@ const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
 const { InMemoryTransport } = require("@modelcontextprotocol/sdk/inMemory.js");
 const { ErrorCode } = require("@modelcontextprotocol/sdk/types.js");
 
-const { bodyBattery, createApp, createHealthMcpServer, cycleContextForDate, dailySummary, formatLocalDate, mergeHealthData, normalizeSleepSession, extractBodyBatterySamples, parseCliArgs, readDailyToolResult, readHealthRecords, readHealthToolResult, readProfile, storeCycleConfig, storeProfile, trainingLoad, waitForWakeEvents, walkBodyBattery } = require("./health-server");
+const { bodyBattery, createApp, createHealthMcpServer, cycleContextForDate, dailySummary, formatLocalDate, mergeHealthData, normalizeSleepSession, extractBodyBatterySamples, parseCliArgs, readDailyToolResult, readHealthRecords, readHealthToolResult, readLiveSleepState, readProfile, storeCycleConfig, storeLiveSleepState, storeProfile, trainingLoad, waitForWakeEvents, walkBodyBattery } = require("./health-server");
 const { integrateBodyBattery } = require("./lib/body-battery");
 const { normalizeBodyBatteryParams } = require("./lib/body-battery-math");
 
@@ -7266,4 +7266,218 @@ test("BBv2 回归5：normalizeBodyBatteryParams 防护非法 curve_interval_minu
   assert.deepStrictEqual(after.active_calories, before.active_calories, "active_calories: null 不得清空已有分时记录");
   assert.deepStrictEqual(after.distance, before.distance, "distance: null 不得清零已有记录");
   assert.deepStrictEqual(after.total_calories, before.total_calories, "total_calories: null 不得清零已有记录");
+});
+
+test("live sleep ingest tracks phone-received state, dedups/rejects stale events, and isolates wait_for_wake", async (t) => {
+  const dir = tmpDataDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ingestToken = "ingest-token-1234567890";
+  const device = { address: "64:79:24:85:8A:9A", name: "HUAWEI Band 11-A9A", type: "HUAWEIBAND11" };
+
+  // 1. 旧客户端只上传历史睡眠时，health_get_status 保持 live_sleep: null。
+  mergeHealthData(dir, {
+    date: "2026-12-23",
+    sleep: [{
+      session_start_time: "2026-12-22T23:30:00+08:00",
+      session_end_time: "2026-12-23T07:10:00+08:00",
+      duration_seconds: 460 * 60,
+      stages: [
+        { start_time: "2026-12-22T23:30:00+08:00", end_time: "2026-12-23T07:10:00+08:00", stage: "light", duration_seconds: 460 * 60 },
+      ],
+    }],
+  });
+  assert.equal(readHealthToolResult(dir, { data_type: "current_status" }).live_sleep, null);
+
+  // 2. 通过 HTTP POST /live-sleep 验收鉴权、基线、03:10 清醒、重复到达、03:19 入睡、旧事件迟到、清晨起床与午睡结束。
+  const app = createApp({ dataDir: dir, ingestToken });
+  const server = app.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once("listening", resolve));
+  const { port } = server.address();
+  const postLiveSleep = (body, auth = `Bearer ${ingestToken}`) => new Promise((resolve, reject) => {
+    const payload = JSON.stringify(body);
+    const req = http.request({
+      host: "127.0.0.1",
+      port,
+      path: "/live-sleep",
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+        ...(auth ? { authorization: auth } : {}),
+      },
+    }, (res) => {
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(data) }));
+    });
+    req.on("error", reject);
+    req.end(payload);
+  });
+
+  // 未鉴权拒绝
+  assert.equal((await postLiveSleep({ state: "asleep", received_at: "2026-12-24T00:05:00+08:00", transition: false }, null)).status, 401);
+
+  // 首次连接基线（transition: false）
+  const baseline = await postLiveSleep({
+    state: "asleep",
+    received_at: "2026-12-24T00:05:00+08:00",
+    transition: false,
+    source: "poll",
+    device,
+  });
+  assert.equal(baseline.status, 200);
+  assert.equal(baseline.body.accepted, true);
+  assert.equal(baseline.body.live_sleep.transition, false);
+  assert.equal(baseline.body.live_sleep.last_transition_at, null);
+
+  // 03:10 收到清醒（真实转换）
+  const wake0310 = await postLiveSleep({
+    state: "awake",
+    received_at: "2026-12-24T03:10:00+08:00",
+    transition: true,
+    previous_state: "asleep",
+    source: "push",
+    device,
+  });
+  assert.equal(wake0310.body.accepted, true);
+  assert.equal(wake0310.body.live_sleep.state, "awake");
+  assert.equal(wake0310.body.live_sleep.last_transition_at, "2026-12-23T19:10:00.000Z");
+
+  // 相同事件重复到达 / 断网重发 -> 幂等忽略
+  const dup0310 = await postLiveSleep({
+    state: "awake",
+    received_at: "2026-12-24T03:10:00+08:00",
+    transition: true,
+    previous_state: "asleep",
+    source: "push",
+    device,
+  });
+  assert.equal(dup0310.body.accepted, false);
+  assert.equal(dup0310.body.reason, "duplicate");
+
+  // 实时清醒绝不触发 health_wait_for_wake（历史分期未到）
+  const wakeBeforeStages = await waitForWakeEvents(dir, { since: 0, timeoutSeconds: 0 });
+  assert.deepEqual(wakeBeforeStages.events, []);
+
+  // 03:19 收到重新入睡
+  const sleep0319 = await postLiveSleep({
+    state: "asleep",
+    received_at: "2026-12-24T03:19:00+08:00",
+    transition: true,
+    previous_state: "awake",
+    source: "push",
+    device,
+  });
+  assert.equal(sleep0319.body.accepted, true);
+  assert.equal(sleep0319.body.live_sleep.state, "asleep");
+
+  // 较旧事件 03:10 迟到 -> 拦截不倒退
+  const stale0310 = await postLiveSleep({
+    state: "awake",
+    received_at: "2026-12-24T03:10:00+08:00",
+    transition: true,
+    previous_state: "asleep",
+    source: "poll",
+    device,
+  });
+  assert.equal(stale0310.body.accepted, false);
+  assert.equal(stale0310.body.reason, "stale");
+  assert.equal(readLiveSleepState(dir).state, "asleep");
+
+  // 非字符串 received_at 被拒
+  assert.equal((await postLiveSleep({ state: "asleep", received_at: 1766505900000, transition: false })).status, 400);
+
+  // 清晨 07:30 最终起床 & 午睡 13:10 入睡 / 13:45 结束 -> 只更新 live_sleep，不触发夜醒事件
+  await postLiveSleep({
+    state: "awake",
+    received_at: "2026-12-24T07:30:00+08:00",
+    transition: true,
+    previous_state: "asleep",
+    source: "push",
+    device,
+  });
+  await postLiveSleep({
+    state: "asleep",
+    received_at: "2026-12-24T13:10:00+08:00",
+    transition: true,
+    previous_state: "awake",
+    source: "push",
+    device,
+  });
+  await postLiveSleep({
+    state: "awake",
+    received_at: "2026-12-24T13:45:00+08:00",
+    transition: true,
+    previous_state: "asleep",
+    source: "push",
+    device,
+  });
+  assert.deepEqual((await waitForWakeEvents(dir, { since: 0, timeoutSeconds: 0 })).events, []);
+
+  // 3. MCP health_get_status 与 health://status/latest 返回最新 live_sleep 且标明手机接收时间语义
+  const mcpServer = createHealthMcpServer(dir);
+  const client = new Client({ name: "live-sleep-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([mcpServer.connect(serverTransport), client.connect(clientTransport)]);
+  t.after(async () => {
+    await Promise.allSettled([client.close(), mcpServer.close()]);
+  });
+
+  const statusTool = JSON.parse((await client.callTool({ name: "health_get_status", arguments: {} })).content[0].text);
+  const statusResource = JSON.parse((await client.readResource({ uri: "health://status/latest" })).contents[0].text);
+  assert.deepEqual(statusResource, statusTool);
+  assert.equal(statusTool.live_sleep.state, "awake");
+  assert.equal(statusTool.live_sleep.received_at, "2026-12-24T05:45:00.000Z");
+  assert.equal(statusTool.live_sleep.received_local, "12/24 13:45");
+  assert.equal(statusTool.live_sleep.last_transition_at, "2026-12-24T05:45:00.000Z");
+  assert.equal(statusTool.live_sleep.last_transition_local, "12/24 13:45");
+  assert.equal(statusTool.live_sleep.timestamp_semantics, "phone_received_at");
+  assert.equal(statusTool.live_sleep.device.address, device.address);
+
+  // 4. 历史分期到达后，health_wait_for_wake 仍按历史分期阈值准确判定夜醒（不混用实时事件，清晨起床和午睡均不触发）
+  mergeHealthData(dir, {
+    date: "2026-12-24",
+    sleep: [
+      {
+        session_start_time: "2026-12-23T23:30:00+08:00",
+        session_end_time: "2026-12-24T07:30:00+08:00",
+        duration_seconds: 465 * 60,
+        stages: [
+          { start_time: "2026-12-23T23:30:00+08:00", end_time: "2026-12-24T03:10:00+08:00", stage: "deep", duration_seconds: 220 * 60 },
+          { start_time: "2026-12-24T03:10:00+08:00", end_time: "2026-12-24T03:19:00+08:00", stage: "awake", duration_seconds: 9 * 60 },
+          { start_time: "2026-12-24T03:19:00+08:00", end_time: "2026-12-24T07:24:00+08:00", stage: "light", duration_seconds: 245 * 60 },
+          { start_time: "2026-12-24T07:24:00+08:00", end_time: "2026-12-24T07:30:00+08:00", stage: "awake", duration_seconds: 6 * 60 },
+        ],
+      },
+      {
+        session_start_time: "2026-12-24T13:10:00+08:00",
+        session_end_time: "2026-12-24T13:45:00+08:00",
+        duration_seconds: 35 * 60,
+        stages: [
+          { start_time: "2026-12-24T13:10:00+08:00", end_time: "2026-12-24T13:45:00+08:00", stage: "nap", duration_seconds: 35 * 60 },
+        ],
+      },
+    ],
+    sleep_stats: [{
+      timestamp: "2026-12-24T07:30:00+08:00",
+      fall_asleep_time: "2026-12-23T23:30:00+08:00",
+      wakeup_time: "2026-12-24T07:30:00+08:00",
+      sleep_score: 84,
+      deep_part: 78,
+    }],
+  });
+  const wakeAfterStages = await waitForWakeEvents(dir, { since: 0, timeoutSeconds: 0 });
+  assert.equal(wakeAfterStages.events.length, 1);
+  assert.equal(wakeAfterStages.events[0].awake_minutes, 9);
+  assert.equal(wakeAfterStages.events[0].start, "2026-12-23T19:10:00.000Z");
+  assert.equal(wakeAfterStages.events[0].end, "2026-12-23T19:19:00.000Z");
+
+  // sleep 与 sleep_stats 原有口径完全保留，不受 live-sleep 干扰（含 12-24 午睡、12-24 主夜与 12-23 主夜）
+  const sleepTool = JSON.parse((await client.callTool({ name: "health_get_sleep", arguments: { days: 2, detail: "summary" } })).content[0].text);
+  assert.equal(sleepTool.recent_sleep_list.length, 3);
+  assert.equal(sleepTool.recent_sleep_list[0].type, "nap");
+  assert.equal(sleepTool.recent_sleep_list[1].type, "sleep");
+  assert.equal(sleepTool.recent_sleep_list[1].awake_minutes, 15);
+  assert.equal(sleepTool.recent_sleep_stats_list[0].sleep_score, 84);
 });

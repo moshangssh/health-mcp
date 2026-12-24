@@ -12,8 +12,10 @@ const {
   cycleContextForDate,
   mergeHealthData,
   readHealthRecords,
+  readLiveSleepState,
   readProfile,
   storeCycleConfig,
+  storeLiveSleepState,
   storeProfile,
 } = require("./lib/storage");
 const { bodyBattery, extractBodyBatterySamples, walkBodyBattery } = require("./lib/body-battery");
@@ -91,6 +93,19 @@ function createApp(options = {}) {
     try {
       const config = storeCycleConfig(dataDir, req.body);
       res.json({ ok: true, enabled: config.enabled });
+    } catch (error) {
+      sendWriteError(req, res, error, "ingest_error");
+    }
+  });
+  app.post("/live-sleep", ...bearerMiddleware(ingestToken), (req, res) => {
+    try {
+      const result = storeLiveSleepState(dataDir, req.body);
+      res.json({
+        ok: true,
+        accepted: result.accepted,
+        ...(result.reason ? { reason: result.reason } : {}),
+        live_sleep: result.live_sleep,
+      });
     } catch (error) {
       sendWriteError(req, res, error, "ingest_error");
     }
@@ -181,9 +196,11 @@ module.exports = {
   readDailyToolResult,
   readHealthRecords,
   readHealthToolResult,
+  readLiveSleepState,
   readProfile,
   startStdioServer,
   storeCycleConfig,
+  storeLiveSleepState,
   storeProfile,
   trainingLoad,
   waitForWakeEvents,
